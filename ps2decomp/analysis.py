@@ -273,6 +273,8 @@ class ImageAnalyzer:
         cases = set()                   # registers holding the case number before it is scaled
         guards = set()                  # registers tested against $zero by a branch guarding the jr
         candidates = []                 # (case_reg, imm) from guarded sltiu seen before `sll`
+        late = []                       # ... and seen after it, on a register not yet a case's
+        slots = set()                   # stack offsets the case number is loaded from
         register_of_sum = register
         addr = jr_addr - 4
         for _ in range(self.JUMP_TABLE_WINDOW):
@@ -284,14 +286,24 @@ class ImageAnalyzer:
             m = ins.mnemonic
             if m in ("beq", "beql", "bne", "bnel") and (ins.rs == 0 or ins.rt == 0):
                 guards.add(ins.rs or ins.rt)
+            if m == "lw" and ins.rs == 29 and cases and (ins.rt in cases or ins.imm in slots):
+                # The case number reloaded from its stack slot for the bound and again
+                # for the scaling (Silent Line's 0x0033A854: both `lw ..., 0x8($sp)`).
+                slots.add(ins.imm)
+                cases.add(ins.rt)
+                for case_reg, imm in late:
+                    if case_reg == ins.rt:
+                        bound = imm
+                if bound is not None:
+                    break
             if index and (ins.rd in cases or (m == "sll" and not cases and ins.rd in index)):
                 # `sll $i, $n, 2` and the moves and sign extensions before it carry the case number
                 if m in ("sll", "sra", "dsll32", "dsra32"):
                     cases.add(ins.rt)
                 elif m in ("addu", "daddu", "or") and 0 in (ins.rs, ins.rt):
                     cases.add(ins.rs or ins.rt)
-                if cases and candidates:
-                    for case_reg, imm in candidates:
+                if cases and (candidates or late):
+                    for case_reg, imm in candidates + late:
                         if case_reg in cases:
                             bound = imm
                             break
@@ -310,6 +322,9 @@ class ImageAnalyzer:
                     # (`lui $v0, hi; addiu $v1, $v0, lo; sll $v0, $i, 2`).
                     low = (ins.rs, ins.imm)
                     index = tuple(r for r in index if r != ins.rt) or index
+                    hoisted = self._hoisted_lui(addr, ins.rs)
+                    if hoisted is not None:
+                        table = ((hoisted << 16) + low[1] + load.imm) & 0xFFFFFFFF
                 elif m == "lui" and ((low and ins.rt == low[0]) or (index and not low and ins.rt in index)):
                     # The table's low half is in the addiu, or else in the load's
                     # own offset: `lui $t, hi; addu $t, $t, $i; lw $r, lo($t)`.
@@ -325,6 +340,10 @@ class ImageAnalyzer:
                     if ins.rs in cases:
                         bound = ins.imm
                         break
+                    # The bound may test the register the case number is then
+                    # copied from (`daddu $s4, $v0, $zero; sltiu $v0, $v0, N`):
+                    # Armored Core 3's 0x0028D2B8 and 0x002B82F0.
+                    late.append((ins.rs, ins.imm))
                 else:
                     candidates.append((ins.rs, ins.imm))
             addr = self._before(addr)
@@ -341,6 +360,29 @@ class ImageAnalyzer:
                 return None             # not a table of code addresses after all
             targets.append(target)
         return targets
+
+    SAVED_REGISTERS = frozenset(range(16, 24)) | {30}   # $s0-$s7, $fp
+    HOIST_SEARCH = 2048                 # instructions searched back for a hoisted lui
+
+    def _hoisted_lui(self, addr: int, register: int):
+        """The upper half a callee-saved `register` holds at `addr` when GCC
+        hoisted the table's `lui` out of the loop into the function's prologue
+        (Armored Core 3's 0x001D8FAC: `lui $s5, 0x5e` 57 instructions before
+        `addiu $v1, $s5, -0x1c10`), or None. The walk back is linear and stops
+        at the previous function's return or anything else writing the register."""
+        if register not in self.SAVED_REGISTERS:
+            return None
+        name = GPR[register]
+        for at in range(addr - 4, max(self.base, addr - 4 * self.HOIST_SEARCH) - 4, -4):
+            ins = DISASM.decode(self.word_at(at), at)
+            if not ins.is_valid or ins.is_return:
+                return None
+            if ins.mnemonic == "lui" and ins.rt == register:
+                return ins.imm
+            if (ins.operands and ins.operands[0] == name and not ins.flags & Flags.STORE
+                    and not ins.is_branch and not ins.is_jump):
+                return None
+        return None
 
     def _before(self, addr: int):
         """Where the walk back from `addr` goes on: the instruction before it, or,
