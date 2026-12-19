@@ -407,6 +407,9 @@ bool OpenWindow(const wchar_t* title, int width, int height);
    port"): set before the window opens. */
 void SetGameTitle(const std::string& title);
 const std::string& GameTitle();
+/* The window's icon: a PNG file's bytes, kept by the caller (static data).
+   Set before the window opens. */
+void SetGameIcon(const void* png, std::size_t size);
 bool WindowOpen();
 bool WindowClosed();
 void PresentFrame();

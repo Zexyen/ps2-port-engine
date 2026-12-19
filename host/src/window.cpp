@@ -234,6 +234,9 @@ std::string& GameTitleText() {
 
 void SetGameTitle(const std::string& title) { GameTitleText() = title; }
 const std::string& GameTitle() { return GameTitleText(); }
+static const void* g_icon_png = nullptr;
+static std::size_t g_icon_size = 0;
+void SetGameIcon(const void* png, std::size_t size) { g_icon_png = png, g_icon_size = size; }
 
 /* PS2HOST_REFRESH_LOG=1: every 600 pictures shown, the screen's refreshes
    they went to (each the first of its blanks after the picture was handed
@@ -375,6 +378,7 @@ bool OpenWindow(const wchar_t* title, int width, int height) {
         const bool big_picture_default = !HasSetting("fullscreen") && rl_mode && std::string(rl_mode) == "bigpicture";
         if (SettingOn("fullscreen", big_picture_default)) g_display->SetFullscreen(true);
         ApplyCursorArt();
+        if (g_icon_png) g_display->SetIcon(g_icon_png, g_icon_size);
         g_display->SetPresentObserver([](std::uint64_t due_ns, std::uint64_t shown_ns, bool dropped) {
             // Shown on the display's own thread (its lane named so); dropped
             // on the thread handing it a newer one.

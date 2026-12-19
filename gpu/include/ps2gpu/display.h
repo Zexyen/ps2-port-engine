@@ -11,6 +11,7 @@
 #ifndef PS2GPU_DISPLAY_H
 #define PS2GPU_DISPLAY_H
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -191,6 +192,8 @@ public:
     virtual bool TakePanelMouse(PanelMouse* state) { (void)state; return false; }
     /* The window's title (taken up by the window's own thread, in Pump). */
     virtual void SetTitle(const std::string& title) { (void)title; }
+    /* The window's icon, from a PNG file's bytes (on the window's thread). */
+    virtual void SetIcon(const void* png, std::size_t size) { (void)png, (void)size; }
     /* The window placed (applied at the next Pump): its client area at x, y
        on the desktop, w x h pixels, framed or borderless - a split screen's
        half. Out of fullscreen first. */

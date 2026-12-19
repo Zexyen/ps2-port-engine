@@ -13,6 +13,7 @@
 #include <SDL3/SDL.h>
 
 #include <atomic>
+#include <cstdio>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -91,6 +92,13 @@ public:
         panel_mouse_.wheel = 0.0f;
         panel_mouse_.moved = false;
         return window_ != nullptr;
+    }
+    void SetIcon(const void* png, std::size_t size) override {
+        SDL_Surface* icon = SDL_LoadPNG_IO(SDL_IOFromConstMem(png, size), true);
+        if (!icon || !SDL_SetWindowIcon(window_, icon))
+            std::fprintf(stderr, "[window] no icon: %s\n", SDL_GetError());
+        if (!icon) return;
+        SDL_DestroySurface(icon);
     }
     void SetTitle(const std::string& title) override {
         std::lock_guard<std::mutex> hold(title_lock_);
