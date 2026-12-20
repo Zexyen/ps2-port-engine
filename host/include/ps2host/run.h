@@ -665,6 +665,9 @@ void SetPath2Filter(std::function<void(u32* words, u32 count, u32 from)> filter)
 /* Optional fast predicate for SetPath2Filter: when set and returning false,
    VIF1 DIRECT blocks bypass the copy and go straight to GsWords. */
 void SetPath2FilterActive(std::function<bool()> active);
+/* The same for the GIF channel's transfers (PATH3), while `active` says so: a
+   game that kicks its 2D's DMA itself, from inline register writes. */
+void SetPath3Filter(std::function<bool()> active, std::function<void(u32* words, u32 count, u32 from)> filter);
 /* The window's display, null when there is none (or no Vulkan one). */
 ps2gpu::Display* WindowDisplay();
 /* What the window shows instead of the software GS's picture (BGRA, as

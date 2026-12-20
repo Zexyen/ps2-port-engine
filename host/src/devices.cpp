@@ -118,6 +118,9 @@ u8 g_vif1_fifo_latch[16] = {};
 // garage was drawn with whatever was uploaded last into its slots (the font).
 Path3Queue g_path3_held;
 bool g_path3_masked = false;
+std::function<bool()> g_path3_filter_active;           // SetPath3Filter
+std::function<void(u32*, u32, u32)> g_path3_filter;
+bool Path3Filtering() { return g_path3_filter && g_path3_filter_active(); }
 
 void Path3(const u32* words, u32 count, u32 from) {
     // Behind what is still held, even unmasked: the GIF keeps PATH3 in order.
@@ -375,6 +378,20 @@ std::string Walk(const Channel& ch, u32 chcr, bool describe) {
         } else if (queued) {
             outcome = CollectDmaChain(state, copy->words, copy->runs, 1u << 16, tags);
             g_chain_words += copy->words.size();
+            if (gif && Path3Filtering()) {      // (the copy is ours: placed in it)
+                u32* at = copy->words.data();
+                for (const auto& [count, from] : copy->runs) {
+                    g_path3_filter(at, count, from);
+                    at += count;
+                }
+            }
+        } else if (gif && Path3Filtering()) {
+            outcome = SendDmaBlocks(state, [](const u32* words, u32 count, u32 from) {
+                static thread_local std::vector<u32> placed;
+                placed.assign(words, words + count);
+                g_path3_filter(placed.data(), count, from);
+                Path3(placed.data(), count, from);
+            }, 1u << 16, tags);
         } else {
             DmaBlockSink sink = [](const u32*, u32, u32) {};
             if (ch.base == 0x10008000u) sink = to_vif(Vif0());
@@ -492,6 +509,10 @@ std::function<bool()> g_path2_filter_active;           // SetPath2FilterActive
 
 void SetPath2Filter(std::function<void(u32* words, u32 count, u32 from)> filter) { g_path2_filter = std::move(filter); }
 void SetPath2FilterActive(std::function<bool()> active) { g_path2_filter_active = std::move(active); }
+void SetPath3Filter(std::function<bool()> active, std::function<void(u32* words, u32 count, u32 from)> filter) {
+    g_path3_filter_active = std::move(active);
+    g_path3_filter = std::move(filter);
+}
 
 void SetGsTraceFrame(long long frame) { g_trace_frame = frame; }
 
