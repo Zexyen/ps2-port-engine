@@ -4945,6 +4945,99 @@ void GpuBridgeUpscaledLineAndPointAlignment() {
     ps2host::GpuSetScale(1);
     fs::remove_all(tmp_dir, ec);
 }
+
+// Regression test for AC2 (Phobos #88): textured 3D strips drawn with TEX0 = 0
+// (tbp=0, tbw=0, psm=0, 1x1) while drawing into FBP 0. Draws outside block 0
+// (including the same y < 32 row band and other pixels inside page 0) must not
+// invalidate the cached 1x1 texture or trigger per-triangle framebuffer
+// write-backs and render-pass breaks; draws into block 0 (0..7, 0..7) must
+// still invalidate and re-decode accurately.
+void GpuBridgeSingleBlockTex0NoSpuriousWriteBacks() {
+    using namespace ps2host::gs;
+
+    Gs& g = TheGs();
+    g.WriteRegister(0x18, 0);               // XYOFFSET_1 = (0, 0)
+    g.WriteRegister(0x47, 0);               // TEST_1: off
+    g.WriteRegister(0x4E, 1ull << 32);      // ZBUF_1: ZMSK=1
+    g.WriteRegister(0x4C, u64(0x00) | (u64(10) << 16) | (u64(PSMCT32) << 24));
+    g.WriteRegister(0x40, (u64(639) << 16) | (u64(223) << 48));
+
+    const auto xy = [](u32 x, u32 y) { return (u64(x) << 4) | ((u64(y) << 4) << 16); };
+    const auto fbits = [](float f) {
+        u32 u = 0;
+        std::memcpy(&u, &f, sizeof u);
+        return u;
+    };
+    const u64 q1 = u64(fbits(1.0f)) << 32;
+    const auto parse_stats = []() -> std::pair<u64, u64> {
+        const std::string s = ps2host::GpuShadowSummary();
+        unsigned long long wb = 0, rel = 0, dl = 0, ul = 0, dec = 0, unch = 0, gdec = 0;
+        std::sscanf(s.c_str(),
+                    "gpu: %llu images into GPU local memory, %llu out of it; %llu KB to the CPU, %llu KB from it; "
+                    "%llu textures decoded (%llu more found unchanged), %llu on the GPU",
+                    &wb, &rel, &dl, &ul, &dec, &unch, &gdec);
+        return {u64(wb), u64(gdec)};
+    };
+
+    // 1. Clear FBP 0 to red so pixel (0,0) is red and block 0 is GPU-dirty.
+    g.WriteRegister(0x00, 6ull);
+    g.WriteRegister(0x01, q1 | 0x800000FFull);   // red
+    g.WriteRegister(0x05, xy(0, 0));
+    g.WriteRegister(0x05, xy(640, 224));
+
+    const auto [wb0, gdec0] = parse_stats();
+
+    // 2. Draw 64 textured triangles with TEX0 = 0 (tbp=0, tbw=0, psm=0, 1x1)
+    //    outside block 0: half in the same y < 32 row band (x=432, y=8) and
+    //    half inside page 0 outside 8x8 block 0 (x=20, y=12).
+    g.WriteRegister(0x06, 0ull);                 // TEX0_1 = 0 (tbp=0, tbw=0, PSMCT32, 1x1, TFX=MODULATE)
+    g.WriteRegister(0x08, 0ull);                 // CLAMP_1 = REPEAT
+    g.WriteRegister(0x14, 0ull);                 // TEX1_1 = nearest
+    g.WriteRegister(0x00, 3ull | (1ull << 4));   // TRIANGLE | TME
+    g.WriteRegister(0x01, q1 | 0x80808080ull);
+    g.WriteRegister(0x02, 0ull);                 // ST = (0, 0)
+    for (u32 i = 0; i < 32; ++i) {
+        g.WriteRegister(0x05, xy(430 + (i & 7), 4));
+        g.WriteRegister(0x05, xy(446 + (i & 7), 4));
+        g.WriteRegister(0x05, xy(430 + (i & 7), 20));
+    }
+    for (u32 i = 0; i < 32; ++i) {
+        g.WriteRegister(0x05, xy(16 + (i & 7), 10));
+        g.WriteRegister(0x05, xy(32 + (i & 7), 10));
+        g.WriteRegister(0x05, xy(16 + (i & 7), 26));
+    }
+    g.Finish();
+    const auto [wb1, gdec1] = parse_stats();
+    std::printf("  single-block tex0=0 (64 draws outside block 0): +%llu write-backs, +%llu GPU decodes\n",
+                (unsigned long long)(wb1 - wb0), (unsigned long long)(gdec1 - gdec0));
+    Check(wb1 - wb0 <= 1, "64 TEX0=0 draws outside block 0 trigger at most 1 write-back");
+    Check(gdec1 - gdec0 <= 1, "64 TEX0=0 draws outside block 0 trigger at most 1 GPU texture decode");
+
+    // 3. Paint block 0 (0..8, 0..8) green, then draw a TEX0=0 triangle at (200, 100):
+    //    must invalidate, write back, re-decode, and sample green.
+    g.WriteRegister(0x00, 6ull);
+    g.WriteRegister(0x01, q1 | 0x8000FF00ull);   // green
+    g.WriteRegister(0x05, xy(0, 0));
+    g.WriteRegister(0x05, xy(8, 8));
+
+    g.WriteRegister(0x06, 0ull);
+    g.WriteRegister(0x00, 3ull | (1ull << 4));   // TRIANGLE | TME
+    g.WriteRegister(0x01, q1 | 0x80808080ull);
+    g.WriteRegister(0x02, 0ull);
+    g.WriteRegister(0x05, xy(200, 100));
+    g.WriteRegister(0x05, xy(240, 100));
+    g.WriteRegister(0x05, xy(200, 140));
+    g.Finish();
+    const auto [wb2, gdec2] = parse_stats();
+    Check(wb2 >= wb1 + 1, "drawing into block 0 triggers write-back for next TEX0=0 draw");
+    Check(gdec2 >= gdec1 + 1, "drawing into block 0 invalidates and re-decodes TEX0=0 texture");
+
+    if (g.on_memory) g.on_memory(0, 0x8C0, false);
+    const u32 px_sampled = g.memory.Read(0, 10, 210, 110, PSMCT32);
+    std::printf("  single-block tex0=0 after block 0 update: (210,110) -> %08X (expect green)\n", px_sampled);
+    Check(((px_sampled >> 8) & 0xFFu) > 200u && (px_sampled & 0xFFu) < 40u && ((px_sampled >> 16) & 0xFFu) < 40u,
+          "TEX0=0 samples updated green pixel after block 0 draw");
+}
 #endif
 
 int main() {
@@ -5078,6 +5171,7 @@ int main() {
     GpuBridgeCpuClutOverGpuTargetKeepsTextureReplacement();
     GpuBridgeContainingOffsetRepeatAndClamp();
     GpuBridgeUpscaledLineAndPointAlignment();
+    GpuBridgeSingleBlockTex0NoSpuriousWriteBacks();
 #endif
     std::printf(g_failures ? "host tests: %d failed\n" : "host tests: all passed\n", g_failures);
     return g_failures ? EXIT_FAILURE : EXIT_SUCCESS;
