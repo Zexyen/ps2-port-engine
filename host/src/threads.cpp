@@ -385,46 +385,11 @@ void StopTimer() {
 std::atomic<u64> g_blank_due_ns{0};
 const bool g_hitch_blanks = std::getenv("PS2HOST_HITCH") != nullptr;
 
-// Nominal steady_clock timestamps of pending blanks queued between VblankTimer
-// and TakeVblank(), so HighFpsSteps() and GsFrame() see the exact VBlank grid
-// timestamp of the blank that just ran instead of noisy EE wake-up wall time.
-std::mutex g_vblank_ts_lock;
-constexpr std::size_t kVblankTsCap = kOwedVblanks + 2;
-u64 g_vblank_ts[kVblankTsCap] = {};
-std::size_t g_vblank_ts_head = 0;
-std::size_t g_vblank_ts_count = 0;
 std::atomic<u64> g_last_vblank_ns{0};       // LastVblankNs
 std::atomic<u64> g_taken_vblank_ns{0};      // TakenVblankNs
 
-void PushVblankTs(u64 ts_ns, bool replace_all) {
-    std::lock_guard<std::mutex> hold(g_vblank_ts_lock);
-    if (replace_all) {
-        g_vblank_ts_head = 0;
-        g_vblank_ts_count = 0;
-    }
-    if (g_vblank_ts_count < kVblankTsCap) {
-        g_vblank_ts[(g_vblank_ts_head + g_vblank_ts_count) % kVblankTsCap] = ts_ns;
-        ++g_vblank_ts_count;
-    } else {
-        // Queue full (a blank was lost): keep the newest timestamp at the tail
-        // so real elapsed time across lost blanks is preserved.
-        g_vblank_ts[(g_vblank_ts_head + g_vblank_ts_count - 1) % kVblankTsCap] = ts_ns;
-    }
-}
-
-u64 PopVblankTs(u64 fallback_ns) {
-    std::lock_guard<std::mutex> hold(g_vblank_ts_lock);
-    if (g_vblank_ts_count == 0) return fallback_ns;
-    const u64 ts = g_vblank_ts[g_vblank_ts_head];
-    g_vblank_ts_head = (g_vblank_ts_head + 1) % kVblankTsCap;
-    --g_vblank_ts_count;
-    return ts;
-}
-
 bool TakeVblank(Scheduler& s) {
     if (!s.vblank_due.exchange(false)) return false;
-    const u64 taken = PopVblankTs(g_last_vblank_ns.load(std::memory_order_relaxed));
-    if (taken) g_taken_vblank_ns.store(taken, std::memory_order_relaxed);
     if (g_hitch_blanks) {
         const u64 due = g_blank_due_ns.load(std::memory_order_relaxed), now = ClockNs();
         if (due && now > due + 4'000'000) {
@@ -440,6 +405,13 @@ bool TakeVblank(Scheduler& s) {
     }
     u32 owed = s.vblank_owed.load();
     while (owed && !s.vblank_owed.compare_exchange_weak(owed, owed - 1)) {
+    }
+    // The blank taken is the oldest pending: `owed` blanks before the last one on the timer's grid.
+    // Derived, not queued, so it cannot drift from the due/owed count (a queue did after a lost
+    // blank and left pacing a period stale for the rest of the run).
+    if (const u64 last = g_last_vblank_ns.load(std::memory_order_relaxed)) {
+        const u64 back = u64(owed) * BlankPeriodNs();
+        g_taken_vblank_ns.store(last > back ? last - back : last, std::memory_order_relaxed);
     }
     if (owed) s.vblank_due = true;
     WakeBlankTimer();
@@ -609,7 +581,6 @@ bool TryDeliverUnlockedBlank(Scheduler& s) {
     const u64 now_ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                std::chrono::steady_clock::now().time_since_epoch()).count());
     g_last_vblank_ns.store(now_ns, std::memory_order_relaxed);
-    PushVblankTs(now_ns, true);
     s.vblank_due.store(true, std::memory_order_release);
     return true;
 }
@@ -712,7 +683,6 @@ void VblankTimer() {
                                       u64(std::chrono::duration_cast<std::chrono::microseconds>(late).count()));
                 const u64 blank_ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(next.time_since_epoch()).count());
                 g_last_vblank_ns.store(blank_ns, std::memory_order_relaxed);
-                PushVblankTs(blank_ns, false);
                 unsigned factor = g_fast_forward.load(std::memory_order_relaxed);
                 if (S().frames < g_fast_until.load(std::memory_order_relaxed)) factor = std::max(factor, g_fast_until_factor.load(std::memory_order_relaxed));
                 const s64 own = g_blank_period_ns.load(std::memory_order_relaxed);
