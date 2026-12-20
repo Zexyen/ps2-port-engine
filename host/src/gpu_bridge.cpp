@@ -1413,10 +1413,12 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32
         t.begin = 16384;
         t.end = 0;
         t.pages.reset();
+        // REGION_CLAMP / REGION_REPEAT read texels past TW x TH (MINU..MAXU).
+        const bool region = Bits(c.clamp, 0, 2) >= 2 || Bits(c.clamp, 2, 2) >= 2;
         for (u32 n = 0; n < mips.count; ++n) {
             const u32 w = std::max(1u, tw >> n), h = std::max(1u, th >> n);
             const u32 bp = mips.tbp[n];
-            const u32 end_n = SingleBlockOf(psm, w, h)
+            const u32 end_n = !region && SingleBlockOf(psm, w, h)
                                   ? std::min(16384u, bp + 1u)
                                   : std::min(16384u, bp + std::max(1u, std::max(1u, mips.tbw[n]) * 64 * h *
                                                                            PixelBits(psm) / 8 / 256 + 32));
@@ -2924,9 +2926,7 @@ void OnDrawSingle(const gs::Gs::DrawCall& call, u32 min_rows = 0) {
         if (t_offset && Bits(c.clamp, 2, 2) == 0) may = false;
         if (may && state.textured && !state.texture_target) {
             const u32 tbp = Bits(c.tex0, 0, 14), tbw = Bits(c.tex0, 14, 6), tpsm = Bits(c.tex0, 20, 6);
-            const u32 tend = SingleBlockOf(tpsm, tw, th)
-                                 ? std::min(16384u, tbp + 1u)
-                                 : std::min(16384u, tbp + std::max(1u, std::max(1u, tbw) * 64 * th * PixelBits(tpsm) / 8 / 256 + 32));
+            const u32 tend = std::min(16384u, tbp + std::max(1u, tbw * 64 * th * PixelBits(tpsm) / 8 / 256 + 32));
             // Over the rows a fast primitive can draw (it reaches no further
             // than this one's rows), not all the target could hold: the
             // race keeps textures past its depth buffer's 448 rows.
