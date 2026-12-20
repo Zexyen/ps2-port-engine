@@ -173,6 +173,30 @@ u32 PixelBits(u32 psm) {
 bool Is16(u32 psm) { return psm == gs::PSMCT16 || psm == gs::PSMCT16S || psm == gs::PSMZ16 || psm == gs::PSMZ16S; }
 bool Is24(u32 psm) { return psm == gs::PSMCT24 || psm == gs::PSMZ24; }
 
+/* Whether a non-Z texture of dimensions w x h fits wholly inside its single
+   base block `tbp` (kBlock*[0][0] == 0 in gs_memory.cpp; Z formats place block
+   0 away from pixel (0,0) so they keep full page bounds). */
+bool SingleBlockOf(u32 psm, u32 w, u32 h) {
+    switch (psm) {
+        case gs::PSMCT32: case gs::PSMCT24: case gs::PSMT8H: case gs::PSMT4HL: case gs::PSMT4HH:
+            return w <= 8 && h <= 8;
+        case gs::PSMCT16: case gs::PSMCT16S:
+            return w <= 16 && h <= 8;
+        case gs::PSMT8:
+            return w <= 16 && h <= 16;
+        case gs::PSMT4:
+            return w <= 32 && h <= 16;
+        default:
+            return false;
+    }
+}
+
+/* Whether an Owned render target's block 0 (`o.begin`) lies at pixel (0,0)
+   (i.e., color formats; Z formats swap quarters so block 0 is not at (0,0)). */
+bool ColorBlock0AtOrigin(u32 psm) {
+    return psm == gs::PSMCT32 || psm == gs::PSMCT24 || psm == gs::PSMCT16 || psm == gs::PSMCT16S;
+}
+
 /* The blocks a buffer's first `rows` rows take: whole rows of pages (32 blocks
    each), FBW pages wide. */
 std::pair<u32, u32> Blocks(u32 fbp, u32 fbw, u32 psm, u32 rows) {
@@ -236,8 +260,16 @@ struct Owned {
     // in dirty_pages while `rect_dirty`: most primitives land inside it.
     u32 rect[4] = {};
     bool rect_dirty = false;
+    // Whether any draw since the last WriteBack touched block 0 (`begin`,
+    // pixels (0..7/15, 0..7) for color formats). Prevents small textures at
+    // `o.begin` (e.g. AC2's 1x1 TEX0=0 meshes over FBP 0) from forcing a
+    // write-back and render-pass break on every triangle outside block 0.
+    bool dirty_block0 = false;
     u64 reloads[4] = {};            // reloads, by why
     u64 drawn_serial = 0;           // when the GPU last drew into it (Bridge::serial)
+    u64 wb_serial = 0;              // drawn_serial of the last WriteBack
+    u64 block0_wb_serial = 0;       // drawn_serial of the last WriteBack that included block 0
+    u64 page_wb_serial[512] = {};   // per-page drawn_serial of the last WriteBack
     u64 checked = 0;                // Bridge::newer_epoch when Use last looked at the others
 };
 
@@ -253,6 +285,8 @@ struct Cached {
     u64 replacement = 0;            // the renderer's image for it (texture_pack::Image::id)
     u64 pack_generation = 0;
     u32 begin = 0, end = 0;
+    Pages pages;                    // exact GS pages covered by [begin, end)
+    bool single_block = false;      // whole texture fits in block `begin` alone
     bool valid = false;
     bool indexed = false;           // in its pages' lists (Bridge::IndexTexture)
     u64 decoded_serial = 0;         // Bridge::serial when decoded
@@ -617,12 +651,15 @@ void WriteBack(Bridge& b, Owned& o) {
     Timed timed(Section::GpuSync);
     const TimelineStep step("sync: a write-back");
     o.gpu_newer = false;
+    const bool had_block0 = o.dirty_block0;
+    o.dirty_block0 = false;
     // Only the columns of the pages drawn since (a page is 64 pixels wide in
     // every format): the fog's triangles in splitscreen's lower view, a few
     // columns each, wrote back the depth buffer's whole width ~110 times a
     // frame.
     u32 first_col = 0, end_col = o.x1;
     ColumnsOf(o, o.dirty_pages, o.x1, &first_col, &end_col);
+    const Pages wb_pages = o.dirty_pages;
     o.dirty_pages.reset();
     o.rect_dirty = false;
     if (o.dirty_end <= o.dirty_begin) return;
@@ -644,6 +681,11 @@ void WriteBack(Bridge& b, Owned& o) {
     if (!done && gs::TheGs().trace) std::fprintf(gs::TheGs().trace_out, "[gpu]   (nothing to write back)\n");
     if (done) {
         ++b.write_backs;
+        o.wb_serial = o.drawn_serial;
+        if (had_block0) o.block0_wb_serial = o.drawn_serial;
+        const u32 p0 = o.dirty_begin / 32, p1 = std::min(512u, (o.dirty_end + 31) / 32);
+        for (u32 p = p0; p < p1; ++p)
+            if (wb_pages.test(p)) o.page_wb_serial[p] = o.drawn_serial;
         const u32 b0 = std::min(o.dirty_begin, 16384u), b1 = std::min(o.dirty_end, 16384u);
         std::fill(b.blocks.begin() + b0, b.blocks.begin() + b1, Bridge::kGpuNewer);
         std::fill(b.clut4_cpu.begin() + b0, b.clut4_cpu.begin() + b1, u8(0));
@@ -918,6 +960,8 @@ void Drew(Bridge& b, Owned& o, u32 x0, u32 x1, u32 y1, u32 y0) {
     const u32 shift = Is16(o.psm) ? 6 : 5, fbw = std::max(1u, o.fbw), row_blocks = fbw * 32;    // a page's rows: 64 or 32
     y1 = std::min(std::max(y1, y0 + 1), o.height);
     y0 = std::min(y0, y1 - 1);
+    const u32 b0w = Is16(o.psm) ? 16u : 8u;
+    if (x0 < b0w && y0 < 8u && ColorBlock0AtOrigin(o.psm)) o.dirty_block0 = true;
     // Already newer than memory over these pages: the others over them were
     // made stale then (any reloaded since wrote this one back first).
     const u32 cx1 = std::min(x1, fbw * 64);
@@ -1268,6 +1312,39 @@ bool GpuHolds(const Bridge& b, u32 begin, u32 end, u32 psm) {
     return false;
 }
 
+bool OwnedDirtyOverTexture(const Owned& o, const Cached& t, u32 tex_psm) {
+    if (!o.gpu_newer || o.dirty_begin >= t.end || t.begin >= o.dirty_end || HighBitsOf24(tex_psm, o.psm))
+        return false;
+    if (t.single_block && t.begin == o.begin && ColorBlock0AtOrigin(o.psm))
+        return o.dirty_block0;
+    return (o.dirty_pages & t.pages).any();
+}
+
+bool OwnedTouchedTextureSince(const Owned& o, const Cached& t, u32 tex_psm) {
+    if (o.drawn_serial <= t.decoded_serial || o.begin >= t.end || t.begin >= o.drawn_end ||
+        HighBitsOf24(tex_psm, o.psm))
+        return false;
+    if (t.single_block && t.begin == o.begin && ColorBlock0AtOrigin(o.psm))
+        return o.dirty_block0 || o.block0_wb_serial > t.decoded_serial;
+    if ((o.dirty_pages & t.pages).any()) return true;
+    if (o.wb_serial > t.decoded_serial) {
+        const u32 p0 = t.begin / 32, p1 = std::min(512u, (t.end + 31) / 32);
+        for (u32 p = p0; p < p1; ++p)
+            if (t.pages.test(p) && o.page_wb_serial[p] > t.decoded_serial) return true;
+    }
+    return false;
+}
+
+bool GpuHoldsTexture(const Bridge& b, const Cached& t, u32 psm) {
+    for (const auto& [key, o] : b.owned)
+        if (OwnedDirtyOverTexture(o, t, psm)) return true;
+    const u32 end = std::min(t.end, 16384u);
+    const bool high_only = psm == gs::PSMT8H || psm == gs::PSMT4HL || psm == gs::PSMT4HH;
+    for (u32 i = t.begin; i < end; ++i)
+        if (b.blocks[i] == Bridge::kGpuNewer && (!high_only || b.high_byte_gpu.test(i))) return true;
+    return false;
+}
+
 /* The renderer's key for the texture the current primitive samples, decoded if
    need be: by the CPU from its copy of local memory, or - when the GPU holds
    the texture's blocks newer (the race reads its own targets' alpha as
@@ -1335,12 +1412,19 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32
         // Every level's blocks (they follow level 0, as a rule).
         t.begin = 16384;
         t.end = 0;
+        t.pages.reset();
         for (u32 n = 0; n < mips.count; ++n) {
-            const u32 h = std::max(1u, th >> n);
-            t.begin = std::min(t.begin, mips.tbp[n]);
-            t.end = std::max(t.end, std::min(16384u, mips.tbp[n] + std::max(1u, std::max(1u, mips.tbw[n]) * 64 * h *
-                                                                                    PixelBits(psm) / 8 / 256 + 32)));
+            const u32 w = std::max(1u, tw >> n), h = std::max(1u, th >> n);
+            const u32 bp = mips.tbp[n];
+            const u32 end_n = SingleBlockOf(psm, w, h)
+                                  ? std::min(16384u, bp + 1u)
+                                  : std::min(16384u, bp + std::max(1u, std::max(1u, mips.tbw[n]) * 64 * h *
+                                                                           PixelBits(psm) / 8 / 256 + 32));
+            t.begin = std::min(t.begin, bp);
+            t.end = std::max(t.end, end_n);
+            for (u32 p = bp / 32; p < std::min(512u, (end_n + 31) / 32); ++p) t.pages.set(p);
         }
+        t.single_block = (t.end == t.begin + 1u);
         b.IndexTexture(&t, true);
     } else {
         b.texture_lru.splice(b.texture_lru.begin(), b.texture_lru, t.lru);
@@ -1354,9 +1438,10 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32
         t.owned_seen = b.owned.size();
     }
     for (const Owned* o : t.over)
-        if (o->drawn_serial > t.decoded_serial && o->begin < t.end && t.begin < o->drawn_end &&
-            !HighBitsOf24(psm, o->psm))
+        if (OwnedTouchedTextureSince(*o, t, psm)) {
             t.valid = false;
+            break;
+        }
     // A texture pack (texture_pack.h), for textures from memory - not ones the
     // GPU drew, as PCSX2 replaces none of those. Turned on or off (Tab):
     // every texture comes back once, replaced or as the game has it.
@@ -1385,7 +1470,7 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32
     bool gpu_holds_now = false;
     auto gpu_decode = [&](u32 upscale) {
         for (auto& [okey, o] : b.owned)
-            if (o.gpu_newer && o.dirty_begin < t.end && t.begin < o.dirty_end && !HighBitsOf24(psm, o.psm))
+            if (OwnedDirtyOverTexture(o, t, psm))
                 WriteBack(b, o);
         Coherent(b, t.begin, t.end, true);
         ps2gpu::GsTextureDecode d;
@@ -1460,7 +1545,7 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32
     };
     // The GPU has newer blocks, or the CLUT rows it reads are only there:
     // decoded there without a look at the CPU's copy.
-    if (!t.valid && (GpuHolds(b, t.begin, t.end, psm) || (clut_rows & ~b.clut_cpu))) {
+    if (!t.valid && (GpuHoldsTexture(b, t, psm) || (clut_rows & ~b.clut_cpu))) {
         Timed timed(Section::GpuSync);
         const TimelineStep step("sync: a texture decoded on the GPU");
         gpu_holds_now = true;
@@ -2839,7 +2924,9 @@ void OnDrawSingle(const gs::Gs::DrawCall& call, u32 min_rows = 0) {
         if (t_offset && Bits(c.clamp, 2, 2) == 0) may = false;
         if (may && state.textured && !state.texture_target) {
             const u32 tbp = Bits(c.tex0, 0, 14), tbw = Bits(c.tex0, 14, 6), tpsm = Bits(c.tex0, 20, 6);
-            const u32 tend = std::min(16384u, tbp + std::max(1u, tbw * 64 * th * PixelBits(tpsm) / 8 / 256 + 32));
+            const u32 tend = SingleBlockOf(tpsm, tw, th)
+                                 ? std::min(16384u, tbp + 1u)
+                                 : std::min(16384u, tbp + std::max(1u, std::max(1u, tbw) * 64 * th * PixelBits(tpsm) / 8 / 256 + 32));
             // Over the rows a fast primitive can draw (it reaches no further
             // than this one's rows), not all the target could hold: the
             // race keeps textures past its depth buffer's 448 rows.
@@ -3687,6 +3774,10 @@ bool RecoverLostGpu(Bridge& b, u64 frame) {
         o.dirty_end = 0;
         o.dirty_pages.reset();
         o.rect_dirty = false;
+        o.dirty_block0 = false;
+        o.wb_serial = 0;
+        o.block0_wb_serial = 0;
+        std::fill(std::begin(o.page_wb_serial), std::end(o.page_wb_serial), 0ull);
         o.checked = 0;
     }
     // every block the CPU's to send, the CLUT's rows too,
@@ -3747,6 +3838,7 @@ void Rescale(Bridge& b, u32 scale) {
         o.dirty_end = 0;
         o.dirty_pages.reset();
         o.rect_dirty = false;
+        o.dirty_block0 = false;
         o.checked = 0;
     }
     ++b.newer_epoch;
@@ -3776,6 +3868,7 @@ void RescaleRule(Bridge& b, u32 fbp_begin, u32 fbp_end, u32 max_fbw) {
         o.dirty_end = 0;
         o.dirty_pages.reset();
         o.rect_dirty = false;
+        o.dirty_block0 = false;
         o.checked = 0;
     }
     ++b.newer_epoch;
