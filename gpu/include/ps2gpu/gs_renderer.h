@@ -23,6 +23,7 @@
 #define PS2GPU_GS_RENDERER_H
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -409,6 +410,16 @@ public:
     virtual void MemoryWrite(std::uint32_t begin, std::uint32_t end, const std::uint8_t* bytes) = 0;
     /* The GPU's copy of blocks, into `bytes` (runs what is recorded, waits). */
     virtual void MemoryRead(std::uint32_t begin, std::uint32_t end, std::uint8_t* bytes) = 0;
+    /* Non-blocking GPU->CPU readback of local memory blocks [begin, end):
+       copies into a slot-owned host-cached buffer in the current command
+       buffer and invokes `done(begin, end, bytes)` when that submission
+       retires (on the renderer's thread, zero extra fence waits). Returns
+       false if unsupported or the current slot already has one in flight. */
+    using AsyncMemoryCallback = std::function<void(std::uint32_t begin, std::uint32_t end, const std::uint8_t* bytes)>;
+    virtual bool AsyncMemoryRead(std::uint32_t begin, std::uint32_t end, AsyncMemoryCallback done) {
+        (void)begin, (void)end, (void)done;
+        return false;
+    }
     /* Words of the GPU's copy patched under masks - `count` of (word index,
        value, mask), the mask's bits set taken from the value - in turn with
        what is recorded, nothing waiting: part of a block written over what

@@ -229,7 +229,8 @@ struct GifShadow {
 };
 GifShadow g_gif_shadow;                         // the EE's
 std::atomic<u32> g_gif_after_vif1{0};           // the worker's: GIF_STAT as the last VIF1 transfer left it
-std::atomic<bool> g_gif_after_known{false};
+std::atomic<u64> g_gif_after_gen{0};            // g_gif_fifo_gen when g_gif_after_vif1 was recorded (0 = invalid)
+std::atomic<u64> g_gif_fifo_gen{1};             // bumped when FIFO/GIF_CTRL changes MSKPATH3 or GIF_STAT
 // The EE's: the register last answered by a guess, nothing it follows
 // queued since - read again, the game is waiting for it to change.
 u32 g_guessed_last = 0;
@@ -404,18 +405,20 @@ std::string Walk(const Channel& ch, u32 chcr, bool describe) {
                       static_cast<unsigned long long>(outcome.quadwords), outcome.tags,
                       outcome.ended ? "" : ", stopped: the chain does not end");
         const u64 quadwords = outcome.quadwords;
+        const u64 gif_gen = g_gif_fifo_gen.load(std::memory_order_acquire);
         if (Shadowing() && (gif || vif1)) {
             GifShadowFromMemory();
             g_guessed_last = 0;             // a read from here on asks again
             if (vif1) {
-                g_gif_shadow = {g_gif_after_known.load(), g_gif_after_vif1.load()};
+                const bool known = g_gif_after_gen.load(std::memory_order_acquire) == gif_gen;
+                g_gif_shadow = {known, known ? g_gif_after_vif1.load(std::memory_order_relaxed) : 0u};
             } else if (g_gif_shadow.known && (g_gif_shadow.value & kGifStatM3P)) {
                 g_gif_shadow.value = (g_gif_shadow.value & ~kGifStatFqc) | (HeldInFifo(quadwords) << kGifStatFqcShift);
             }
         }
         if (queued) {
             ChainCopy* raw = copy.release();
-            Vif1Run([raw, gif, quadwords] {
+            Vif1Run([raw, gif, quadwords, gif_gen] {
                 const u32* at = raw->words.data();
                 if (!gif) {
                     for (const auto& [count, from] : raw->runs) {
@@ -423,8 +426,10 @@ std::string Walk(const Channel& ch, u32 chcr, bool describe) {
                         at += count;
                     }
                     ReleaseChainCopy(raw);
-                    g_gif_after_vif1 = *Register(kGifStat);
-                    g_gif_after_known = true;
+                    if (gif_gen == g_gif_fifo_gen.load(std::memory_order_acquire)) {
+                        g_gif_after_vif1.store(*Register(kGifStat), std::memory_order_relaxed);
+                        g_gif_after_gen.store(gif_gen, std::memory_order_release);
+                    }
                 } else if (!g_path3_masked && g_path3_held.empty()) {
                     for (const auto& [count, from] : raw->runs) {
                         GsWords(3, at, count, from);
@@ -445,9 +450,9 @@ std::string Walk(const Channel& ch, u32 chcr, bool describe) {
         } else {
             if (gif && (*Register(kGifStat) & kGifStatM3P))
                 *Register(kGifStat) = (*Register(kGifStat) & ~kGifStatFqc) | (HeldInFifo(quadwords) << kGifStatFqcShift);
-            if (vif1) {
-                g_gif_after_vif1 = *Register(kGifStat);
-                g_gif_after_known = true;
+            if (vif1 && gif_gen == g_gif_fifo_gen.load(std::memory_order_acquire)) {
+                g_gif_after_vif1.store(*Register(kGifStat), std::memory_order_relaxed);
+                g_gif_after_gen.store(gif_gen, std::memory_order_release);
             }
         }
     } catch (const MemoryFault& fault) {
@@ -924,6 +929,7 @@ void InstallDevices() {
     };
     m.OnWrite(kGifCtrl, [](u32, u64 value) {
         if (!(value & 1u)) return;                  // RST: reset GIF and clear PATH3 mask
+        g_gif_fifo_gen.fetch_add(1, std::memory_order_acq_rel);
         if (Shadowing()) {
             GifShadowFromMemory();
             g_guessed_last = 0;
@@ -980,17 +986,22 @@ void InstallDevices() {
     m.OnWrite(kVif1Fifo + 12, [](u32, u64) {
         const u32* fifo = Register(kVif1Fifo);
         const std::array<u32, 4> words{fifo[0], fifo[1], fifo[2], fifo[3]};
-        if (Shadowing()) {
-            // Commands of a word, as the FIFO's quadwords are here: MSKPATH3's
-            // effect followed, the others leaving GIF_STAT be; anything else,
-            // and what it leaves is not known.
+        const bool shadowing = Shadowing();
+        if (shadowing) {
             GifShadowFromMemory();
             g_guessed_last = 0;
-            for (u32 word : words) {
-                const u32 cmd = (word >> 24) & 0x7F;
-                if (cmd == 0x06) ShadowMask((word >> 15) & 1);
-                else if (!(cmd <= 0x05 || cmd == 0x07 || cmd == 0x10 || cmd == 0x11 || cmd == 0x13))
-                    g_gif_shadow.known = false;
+        }
+        // Always advance g_gif_fifo_gen (even before Shadowing() turns on,
+        // e.g. --real-time-from) so a prior VIF1 DMA's GIF_STAT is never
+        // reused across a FIFO MSKPATH3 or unknown command.
+        for (u32 word : words) {
+            const u32 cmd = (word >> 24) & 0x7F;
+            if (cmd == 0x06) {
+                if (shadowing) ShadowMask((word >> 15) & 1);
+                g_gif_fifo_gen.fetch_add(1, std::memory_order_acq_rel);
+            } else if (!(cmd <= 0x05 || cmd == 0x07 || cmd == 0x10 || cmd == 0x11 || cmd == 0x13)) {
+                if (shadowing) g_gif_shadow.known = false;
+                g_gif_fifo_gen.fetch_add(1, std::memory_order_acq_rel);
             }
         }
         Vif1Run([words] {

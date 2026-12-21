@@ -671,13 +671,43 @@ void Gs::ApplyPrivileged(u32 address, u64 value) {
 void Gs::Touch(u32 bp, u32 bw, u32 psm, u32 x, u32 y, u32 w, u32 h, bool write) const {
     if (!on_memory) return;
     last_transfer = TouchSeen{bp, bw, psm, x, y, w, h, write};
-    (void)x;
     // Whole rows of pages: buffers are laid out a page (8 KB, 32 blocks) at a
     // time, rows of FBW pages, 32 to 128 pixels tall by format.
     const u32 page_rows = (psm == PSMCT32 || psm == PSMCT24 || psm == PSMZ32 || psm == PSMZ24 ||
                            psm == PSMT8H || psm == PSMT4HL || psm == PSMT4HH) ? 32
                         : (psm == PSMT4) ? 128 : 64;
     const u32 pages_wide = std::max(1u, (psm == PSMT8 || psm == PSMT4) ? bw / 2 : bw);
+    if (!write) {
+        if (w > 0 && h > 0 && u64(w) * h <= 256) {
+            u32 touched[256];
+            std::size_t n = 0;
+            for (u32 iy = 0; iy < h; ++iy)
+                for (u32 ix = 0; ix < w; ++ix) {
+                    u32 nibble = 0;
+                    touched[n++] = Memory::Address(bp, bw, (x + ix) % 2048, (y + iy) % 2048, psm, &nibble) / 256;
+                }
+            std::sort(touched, touched + n);
+            n = std::size_t(std::unique(touched, touched + n) - touched);
+            for (std::size_t i = 0; i < n;) {
+                std::size_t j = i + 1;
+                while (j < n && touched[j] == touched[j - 1] + 1) ++j;
+                on_memory(touched[i], touched[j - 1] + 1, false);
+                i = j;
+            }
+            return;
+        }
+        const u32 rows = (y + h + page_rows - 1) / page_rows;
+        const u32 end = bp + rows * pages_wide * 32;
+        if (y + h <= 2048 && end <= 16384) {
+            const u32 read_begin = bp + (y / page_rows) * pages_wide * 32;
+            on_memory(read_begin, end, false);
+        } else if (y + h > 2048) {
+            on_memory(0, 16384, false);
+        } else {
+            on_memory(std::min(bp, 16384u), std::min(end, 16384u), false);
+        }
+        return;
+    }
     const u32 rows = (y + h + page_rows - 1) / page_rows;
     const u32 begin = bp, end = bp + rows * pages_wide * 32;
     // Written, which blocks the rectangle covers, whole or in part, a block's
@@ -693,7 +723,7 @@ void Gs::Touch(u32 bp, u32 bw, u32 psm, u32 x, u32 y, u32 w, u32 h, bool write) 
         case PSMT4: cw = 32; ch = 16; break;
         default: break;
     }
-    if (!write || !on_write || !cw || !bw || x + w > bw * 64 || end > 16384 || end <= begin) {
+    if (!on_write || !cw || !bw || x + w > bw * 64 || end > 16384 || end <= begin) {
         on_memory(begin, end, write);
         return;
     }

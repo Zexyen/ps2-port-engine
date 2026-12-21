@@ -744,6 +744,7 @@ public:
     void SetScaleRule(std::uint32_t fbp_begin, std::uint32_t fbp_end, std::uint32_t max_fbw) override;
     void MemoryWrite(std::uint32_t begin, std::uint32_t end, const std::uint8_t* bytes) override;
     void MemoryRead(std::uint32_t begin, std::uint32_t end, std::uint8_t* bytes) override;
+    bool AsyncMemoryRead(std::uint32_t begin, std::uint32_t end, AsyncMemoryCallback done) override;
     void MemoryPatch(const std::uint32_t* words, std::size_t count) override;
     bool TargetToMemory(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm, std::uint32_t cols,
                         std::uint32_t rows, std::uint32_t first_row, std::uint32_t first_col) override;
@@ -1272,6 +1273,18 @@ private:
     };
     std::vector<Staged> staging_free_;
     std::unordered_map<VkBuffer, Staged> staging_live_;
+    struct ReadbackBuffer {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        void* mapped = nullptr;
+        VkDeviceSize size = 0;
+        bool coherent = true;
+        bool busy = false;
+    };
+    ReadbackBuffer readback_;
+    ReadbackBuffer async_readback_[VulkanGpu::kSlots];
+    bool EnsureReadback(ReadbackBuffer& rb, VkDeviceSize bytes);
+    void DestroyReadback(ReadbackBuffer& rb);
 
     /* GS local memory on the GPU (swizzle.comp): the memory itself, and the
        linear buffer texture decodes go through (images go to and from
@@ -3028,6 +3041,65 @@ void VulkanGsRenderer::MemoryPatch(const std::uint32_t* words, std::size_t count
     });
 }
 
+bool VulkanGsRenderer::EnsureReadback(ReadbackBuffer& rb, VkDeviceSize bytes) {
+    if (rb.buffer && rb.size >= bytes) return true;
+    DestroyReadback(rb);
+    VkDeviceSize size = VkDeviceSize(64) << 10;
+    while (size < bytes && size < kLocalMemory) size *= 2;
+    if (size < bytes) size = bytes;
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = size;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (vkCreateBuffer(g_.device, &bci, nullptr, &rb.buffer) != VK_SUCCESS) {
+        DestroyReadback(rb);
+        return false;
+    }
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(g_.device, rb.buffer, &req);
+    std::uint32_t type = g_.FindMemory(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                               VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
+                                                               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    bool coherent = true;
+    if (type == ~0u) {
+        type = g_.FindMemory(req.memoryTypeBits,
+                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        coherent = false;
+    }
+    if (type == ~0u) {
+        type = g_.FindMemory(req.memoryTypeBits,
+                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        coherent = true;
+    }
+    if (type == ~0u) {
+        DestroyReadback(rb);
+        return false;
+    }
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = type;
+    if (vkAllocateMemory(g_.device, &mai, nullptr, &rb.memory) != VK_SUCCESS ||
+        vkBindBufferMemory(g_.device, rb.buffer, rb.memory, 0) != VK_SUCCESS ||
+        vkMapMemory(g_.device, rb.memory, 0, VK_WHOLE_SIZE, 0, &rb.mapped) != VK_SUCCESS) {
+        DestroyReadback(rb);
+        return false;
+    }
+    rb.size = size;
+    rb.coherent = coherent;
+    return true;
+}
+
+void VulkanGsRenderer::DestroyReadback(ReadbackBuffer& rb) {
+    if (rb.mapped && rb.memory) vkUnmapMemory(g_.device, rb.memory);
+    if (rb.buffer) vkDestroyBuffer(g_.device, rb.buffer, nullptr);
+    if (rb.memory) vkFreeMemory(g_.device, rb.memory, nullptr);
+    rb.buffer = VK_NULL_HANDLE;
+    rb.memory = VK_NULL_HANDLE;
+    rb.mapped = nullptr;
+    rb.size = 0;
+    rb.coherent = true;
+    rb.busy = false;
+}
+
 void VulkanGsRenderer::MemoryRead(std::uint32_t begin, std::uint32_t end, std::uint8_t* bytes) {
     if (end > kLocalMemory / 256) {     // (past local memory: nothing there, read as zero)
         const std::uint32_t last = std::uint32_t(kLocalMemory / 256), from = std::max(begin, last);
@@ -3037,21 +3109,63 @@ void VulkanGsRenderer::MemoryRead(std::uint32_t begin, std::uint32_t end, std::u
     if (end <= begin) return;
     Flush();
     const VkDeviceSize size = VkDeviceSize(end - begin) * 256;
-    VkBuffer buffer = VK_NULL_HANDLE;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
-    void* mapped = nullptr;
-    if (!Buffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &buffer, &memory, &mapped)) return;
+    if (!EnsureReadback(readback_, size)) return;
     g_.Run([&](VkCommandBuffer cmd) {
         MemoryBarrier(cmd);
         const VkBufferCopy copy{VkDeviceSize(begin) * 256, 0, size};
-        vkCmdCopyBuffer(cmd, gsmem_, buffer, 1, &copy);
+        vkCmdCopyBuffer(cmd, gsmem_, readback_.buffer, 1, &copy);
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 1, &mb, 0, nullptr, 0, nullptr);
         g_.Mark(cmd, kProfMemory);
-        MemoryBarrier(cmd);
     }, "a memory read-back");
-    std::memcpy(bytes, mapped, std::size_t(size));
-    vkUnmapMemory(g_.device, memory);
-    vkDestroyBuffer(g_.device, buffer, nullptr);
-    vkFreeMemory(g_.device, memory, nullptr);
+    if (!readback_.coherent) {
+        VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        range.memory = readback_.memory;
+        range.offset = 0;
+        range.size = VK_WHOLE_SIZE;
+        vkInvalidateMappedMemoryRanges(g_.device, 1, &range);
+    }
+    std::memcpy(bytes, readback_.mapped, std::size_t(size));
+}
+
+bool VulkanGsRenderer::AsyncMemoryRead(std::uint32_t begin, std::uint32_t end, AsyncMemoryCallback done) {
+    end = std::min<std::uint32_t>(end, std::uint32_t(kLocalMemory / 256));
+    if (end <= begin || !done || Lost()) return false;
+    Flush();
+    const int slot = g_.slot();
+    ReadbackBuffer& rb = async_readback_[slot];
+    if (rb.busy) return false;
+    const VkDeviceSize size = VkDeviceSize(end - begin) * 256;
+    if (!EnsureReadback(rb, size)) return false;
+    rb.busy = true;
+    g_.Record([&](VkCommandBuffer cmd) {
+        MemoryBarrier(cmd);
+        const VkBufferCopy copy{VkDeviceSize(begin) * 256, 0, size};
+        vkCmdCopyBuffer(cmd, gsmem_, rb.buffer, 1, &copy);
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 1, &mb, 0, nullptr, 0, nullptr);
+        g_.Mark(cmd, kProfMemory);
+    });
+    g_.AfterSubmit([this, slot, begin, end, done = std::move(done)]() mutable {
+        ReadbackBuffer& r = async_readback_[slot];
+        r.busy = false;
+        if (Lost() || !r.mapped) return;
+        if (!r.coherent) {
+            VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+            range.memory = r.memory;
+            range.offset = 0;
+            range.size = VK_WHOLE_SIZE;
+            vkInvalidateMappedMemoryRanges(g_.device, 1, &range);
+        }
+        done(begin, end, static_cast<const std::uint8_t*>(r.mapped));
+    });
+    return true;
 }
 
 bool VulkanGsRenderer::TargetToMemory(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm, std::uint32_t cols,
@@ -4784,8 +4898,94 @@ void VulkanGsRenderer::UploadDepth(std::uint32_t zbp, std::uint32_t width, std::
     });
 }
 
-void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v, std::size_t count) {
+/* Exact alpha-test simplification matching gs.frag's alpha math: eliminates
+   two-pass splitting (and enables early-Z) when vertex alphas guarantee that
+   every pixel passes or every pixel fails. Returns false if the draw is
+   completely discarded (all fail with AFAIL=KEEP, or ZB_ONLY without depth
+   writes). */
+static bool SimplifyAlphaTest(GsDrawState& s, const GsVertex* v, std::size_t count) {
+    if (!s.alpha_test || count < 3) return true;
+    std::uint32_t min_va = 255u, max_va = 0u;
+    if (s.gouraud) {
+        for (std::size_t i = 0; i < count; ++i) {
+            const std::uint32_t a = v[i].a;
+            if (a < min_va) min_va = a;
+            if (a > max_va) max_va = a;
+        }
+    } else {
+        for (std::size_t i = 2; i < count; i += 3) {
+            const std::uint32_t a = v[i].a;
+            if (a < min_va) min_va = a;
+            if (a > max_va) max_va = a;
+        }
+    }
+    std::uint32_t a_lo = 0u, a_hi = 255u;
+    if (!s.textured || !s.tcc) {
+        a_lo = min_va;
+        a_hi = max_va;
+    } else {
+        switch (s.tfx) {
+            case TextureFunction::Modulate:
+                a_lo = 0u;
+                a_hi = std::min<std::uint32_t>(255u, (255u * max_va) / 128u);
+                break;
+            case TextureFunction::Highlight:
+                a_lo = min_va;
+                a_hi = 255u;
+                break;
+            case TextureFunction::Decal:
+            case TextureFunction::Highlight2:
+                a_lo = 0u;
+                a_hi = 255u;
+                break;
+        }
+    }
+    const std::uint32_t aref = s.aref;
+    bool all_pass = false, all_fail = false;
+    switch (s.atst) {
+        case 0u: all_fail = true; break;
+        case 1u: all_pass = true; break;
+        case 2u: all_pass = a_hi < aref; all_fail = a_lo >= aref; break;
+        case 3u: all_pass = a_hi <= aref; all_fail = a_lo > aref; break;
+        case 4u: all_pass = (a_lo == aref && a_hi == aref); all_fail = (a_hi < aref || a_lo > aref); break;
+        case 5u: all_pass = a_lo >= aref; all_fail = a_hi < aref; break;
+        case 6u: all_pass = a_lo > aref; all_fail = a_hi <= aref; break;
+        case 7u: all_pass = (a_hi < aref || a_lo > aref); all_fail = (a_lo == aref && a_hi == aref); break;
+        default: break;
+    }
+    if (all_pass) {
+        s.alpha_test = false;
+        return true;
+    }
+    if (all_fail) {
+        switch (s.afail) {
+            case 0u: return false;
+            case 1u:
+                s.alpha_test = false;
+                s.depth_write = false;
+                if (s.depth && s.ztst == 1u) s.depth = false;
+                return true;
+            case 2u:
+                if (!(s.depth && s.depth_write)) return false;
+                s.alpha_test = false;
+                s.fbmsk = 0xFFFFFFFFu;
+                s.blend = false;
+                return true;
+            default:
+                s.alpha_test = false;
+                s.depth_write = false;
+                s.fbmsk |= 0xFF000000u;
+                if (s.depth && s.ztst == 1u) s.depth = false;
+                return true;
+        }
+    }
+    return true;
+}
+
+void VulkanGsRenderer::DrawTriangles(const GsDrawState& in_state, const GsVertex* v, std::size_t count) {
     RecordShuffle();
+    GsDrawState state = in_state;
+    if (!SimplifyAlphaTest(state, v, count)) return;
     if (!SameBatch(state, state_)) Flush();
     // A primitive sampling the target it draws into, where the batch has
     // drawn already: the batch so far first (the next takes a new copy).
@@ -5094,15 +5294,17 @@ void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v
    at a time applies - a target sampled as it is drawn, a blend in the
    shader, an alpha test in two passes, a sprite's or flat quad's range on a
    target drawn larger. Else each as DrawTriangles. */
-void VulkanGsRenderer::DrawTriangleRun(const GsDrawState& state, const GsVertex* v, std::size_t per,
+void VulkanGsRenderer::DrawTriangleRun(const GsDrawState& in_state, const GsVertex* v, std::size_t per,
                                        std::size_t prims) {
+    GsDrawState state = in_state;
+    if (per >= 3 && per % 3 == 0 && !SimplifyAlphaTest(state, v, per * prims)) return;
     const bool feedback = state.textured && state.texture_target && state.tex_fbp == state.fbp &&
                           state.tex_fbw == state.fbw;
     const bool depth_written = state.depth && state.depth_write;
     const bool two_pass = state.alpha_test && state.atst != 1 &&
                           (((state.afail == 1 || state.afail == 2) && depth_written) || state.afail == 3);
     if (per < 3 || per % 3 || feedback || ShaderBlend(state) || two_pass || state.sprite) {
-        for (std::size_t i = 0; i < prims; ++i) DrawTriangles(state, v + i * per, per);
+        for (std::size_t i = 0; i < prims; ++i) DrawTriangles(in_state, v + i * per, per);
         return;
     }
     if (scale_ > 1 && state.textured && !state.texture_target && per == 3) {
@@ -5973,6 +6175,8 @@ VulkanGsRenderer::~VulkanGsRenderer() {
         vkDestroyBuffer(g_.device, staged.buffer, nullptr);
         vkFreeMemory(g_.device, staged.memory, nullptr);
     }
+    DestroyReadback(readback_);
+    for (ReadbackBuffer& rb : async_readback_) DestroyReadback(rb);
     for (VertexRing* rings : {vertex_rings_, staging_rings_})
         for (int slot = 0; slot < VulkanGpu::kSlots; ++slot)
         for (VertexChunk& chunk : rings[slot].chunks) {
