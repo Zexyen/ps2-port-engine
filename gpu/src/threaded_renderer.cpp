@@ -420,6 +420,16 @@ public:
         Drain(5);
         inner_->MemoryRead(begin, end, bytes);
     }
+    bool AsyncMemoryRead(std::uint32_t begin, std::uint32_t end, AsyncMemoryCallback done) override {
+        if (!done) return false;
+        auto* cb = new AsyncMemoryCallback(std::move(done));
+        const std::uint32_t a[2] = {begin, end};
+        Op(kAsyncMemoryRead, sizeof a + sizeof cb);
+        Put(a, sizeof a);
+        Put(&cb, sizeof cb);
+        End();
+        return true;
+    }
     bool ReadDepth(std::uint32_t zbp, std::uint32_t width, std::uint32_t height,
                    std::vector<std::uint32_t>* z) override {
         Drain(8);
@@ -488,7 +498,7 @@ private:
         kReleaseTexture, kMemoryWrite, kMemoryPatch, kTargetFromMemory, kDepthFromMemory, kTextureFromMemory,
         kClutFromMemory, kClutRows, kReloadKeepsColour, kTargetRowsFromMemory, kDepthRowsFromMemory,
         kTargetToMemory, kDepthToMemory, kChannelShuffle, kLocalCopy, kRunEffect, kUploadReplacement,
-        kUploadMesh, kReleaseMesh, kDrawMesh, kDrawMeshWith, kUseMaterial,
+        kUploadMesh, kReleaseMesh, kDrawMesh, kDrawMeshWith, kUseMaterial, kAsyncMemoryRead,
     };
     // The images a draw makes (VulkanGsRenderer::Flush): its target, and its
     // depth buffer as large as the target was made.
@@ -782,6 +792,15 @@ private:
                     std::uint32_t a[10];
                     std::memcpy(a, at, sizeof a);
                     if (r.DepthToMemory(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[9]) != (a[8] != 0)) ++wrong_;
+                    break;
+                }
+                case kAsyncMemoryRead: {
+                    std::uint32_t a[2];
+                    std::memcpy(a, at, sizeof a);
+                    AsyncMemoryCallback* raw = nullptr;
+                    std::memcpy(&raw, at + sizeof a, sizeof raw);
+                    std::unique_ptr<AsyncMemoryCallback> cb(raw);
+                    if (cb && *cb) r.AsyncMemoryRead(a[0], a[1], std::move(*cb));
                     break;
                 }
                 default: break;

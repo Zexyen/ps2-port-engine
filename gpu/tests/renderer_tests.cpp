@@ -1148,6 +1148,132 @@ void SpriteRepeatAndAtlasOvershoot(ps2gpu::GsRenderer& renderer) {
     renderer.SetScale(1);
 }
 
+void SimplifyAlphaTestExactness(ps2gpu::GsRenderer& renderer) {
+    renderer.SetScale(1);
+    const std::uint32_t fbp = 0x340, zbp = 0x380;
+    auto base = [&] {
+        ps2gpu::GsDrawState s = Target(fbp);
+        s.depth = true;
+        s.zbp = zbp;
+        s.ztst = 1;
+        s.depth_write = true;
+        return s;
+    };
+    auto draw_z = [&](const ps2gpu::GsDrawState& s, float x0, float y0, float x1, float y1, std::uint32_t z,
+                      std::uint32_t rgba) {
+        const std::uint8_t r = rgba & 0xFF, g = (rgba >> 8) & 0xFF, b = (rgba >> 16) & 0xFF, a = rgba >> 24;
+        const ps2gpu::GsVertex v[6] = {
+            {x0, y0, z, r, g, b, a, 0, 0, 1}, {x1, y0, z, r, g, b, a, 1, 0, 1},
+            {x0, y1, z, r, g, b, a, 0, 1, 1}, {x1, y0, z, r, g, b, a, 1, 0, 1},
+            {x1, y1, z, r, g, b, a, 1, 1, 1}, {x0, y1, z, r, g, b, a, 0, 1, 1}};
+        renderer.DrawTriangles(s, v, 6);
+    };
+
+    // Clear colour & Z to known baseline (0x100).
+    draw_z(base(), 0, 0, 64, 64, 0x100, Rgba(0x10, 0x20, 0x30, 0x40));
+
+    // 1. Untextured a=0xFF with ATST=GEQUAL, AREF=0x80, AFAIL=FB_ONLY: all-pass (writes colour AND depth).
+    ps2gpu::GsDrawState at = base();
+    at.alpha_test = true;
+    at.atst = 5;
+    at.aref = 0x80;
+    at.afail = 1;
+    at.ztst = 2;
+    draw_z(at, 0, 0, 16, 16, 0x500, Rgba(0xE0, 0x10, 0x10, 0xFF));
+    draw_z(at, 0, 0, 16, 16, 0x300, Rgba(0x10, 0xE0, 0x10, 0xFF));
+    Check(Pixel(renderer, fbp, 8, 8) == Rgba(0xE0, 0x10, 0x10, 0xFF),
+          "SimplifyAlphaTest: untextured a=0xFF all-pass writes colour and depth");
+
+    // 2. Textured MODULATE TCC=1, vertex a=0x40 (max alpha = 127 < 128): all-fail with FB_ONLY
+    //    writes colour, does NOT write depth.
+    const std::uint32_t tex_opaque[4] = {Rgba(0x80, 0x80, 0x80, 0xFF), Rgba(0x80, 0x80, 0x80, 0xFF),
+                                         Rgba(0x80, 0x80, 0x80, 0xFF), Rgba(0x80, 0x80, 0x80, 0xFF)};
+    renderer.UploadTexture(980, tex_opaque, 2, 2);
+    ps2gpu::GsDrawState mod = at;
+    mod.textured = true;
+    mod.texture = 980;
+    mod.tfx = ps2gpu::TextureFunction::Modulate;
+    mod.tcc = true;
+    draw_z(mod, 16, 0, 32, 16, 0x900, Rgba(0x80, 0x80, 0x00, 0x40));
+    // Subsequent draw at z=0x700 must pass depth test since z stayed 0x100.
+    draw_z(at, 16, 0, 32, 16, 0x700, Rgba(0x00, 0xC0, 0xC0, 0xFF));
+    Check(Pixel(renderer, fbp, 24, 8) == Rgba(0x00, 0xC0, 0xC0, 0xFF),
+          "SimplifyAlphaTest: MODULATE a=0x40 all-fail FB_ONLY skips depth write");
+
+    // 3. AFAIL=KEEP all-fail: colour and depth stay untouched.
+    ps2gpu::GsDrawState keep = mod;
+    keep.afail = 0;
+    draw_z(keep, 32, 0, 48, 16, 0xA00, Rgba(0xFF, 0xFF, 0xFF, 0x40));
+    Check(Pixel(renderer, fbp, 40, 8) == Rgba(0x10, 0x20, 0x30, 0x40),
+          "SimplifyAlphaTest: all-fail KEEP drops draw");
+
+    // 4. AFAIL=ZB_ONLY all-fail: colour stays untouched, depth updates to 0xA00.
+    ps2gpu::GsDrawState zbonly = mod;
+    zbonly.afail = 2;
+    draw_z(zbonly, 32, 0, 48, 16, 0xA00, Rgba(0xFF, 0xFF, 0xFF, 0x40));
+    draw_z(at, 32, 0, 48, 16, 0x800, Rgba(0xFF, 0x00, 0x00, 0xFF));
+    Check(Pixel(renderer, fbp, 40, 8) == Rgba(0x10, 0x20, 0x30, 0x40),
+          "SimplifyAlphaTest: all-fail ZB_ONLY preserves colour and writes depth");
+
+    // 5. AFAIL=RGB_ONLY all-fail: RGB updates, alpha stays 0x40, depth stays 0x100.
+    ps2gpu::GsDrawState rgbonly = mod;
+    rgbonly.afail = 3;
+    draw_z(rgbonly, 0, 16, 16, 32, 0xB00, Rgba(0x80, 0x00, 0x80, 0x40));
+    Check(Pixel(renderer, fbp, 8, 24) == Rgba(0x80, 0x00, 0x80, 0x40),
+          "SimplifyAlphaTest: all-fail RGB_ONLY writes RGB and preserves alpha");
+    draw_z(at, 0, 16, 16, 32, 0x600, Rgba(0x00, 0xFF, 0x00, 0xFF));
+    Check(Pixel(renderer, fbp, 8, 24) == Rgba(0x00, 0xFF, 0x00, 0xFF),
+          "SimplifyAlphaTest: all-fail RGB_ONLY skips depth write");
+
+    // 6. Mixed texture alpha (left=0xFF, right=0x00) with vertex a=0x80: true two-pass.
+    const std::uint32_t tex_half[2] = {Rgba(0x80, 0x00, 0x00, 0xFF), Rgba(0x00, 0x00, 0x80, 0x00)};
+    renderer.UploadTexture(981, tex_half, 2, 1);
+    ps2gpu::GsDrawState mix = at;
+    mix.textured = true;
+    mix.texture = 981;
+    mix.tfx = ps2gpu::TextureFunction::Modulate;
+    mix.tcc = true;
+    draw_z(mix, 16, 16, 32, 32, 0x800, Rgba(0x80, 0x80, 0x80, 0x80));
+    draw_z(at, 16, 16, 32, 32, 0x400, Rgba(0x00, 0xFF, 0x00, 0xFF));
+    Check(Pixel(renderer, fbp, 18, 24) == Rgba(0x80, 0x00, 0x00, 0xFF),
+          "SimplifyAlphaTest: mixed two-pass passing texel keeps colour and depth");
+    Check(Pixel(renderer, fbp, 30, 24) == Rgba(0x00, 0xFF, 0x00, 0xFF),
+          "SimplifyAlphaTest: mixed two-pass failing texel did not write depth");
+    renderer.ReleaseTexture(980);
+    renderer.ReleaseTexture(981);
+}
+
+void CachedAndAsyncMemoryRead(ps2gpu::GsRenderer& renderer) {
+    std::vector<std::uint8_t> pat_a(16 * 256), pat_b(32 * 256), pat_c(8 * 256), got;
+    for (std::size_t i = 0; i < pat_a.size(); ++i) pat_a[i] = std::uint8_t(i * 3u + 1u);
+    for (std::size_t i = 0; i < pat_b.size(); ++i) pat_b[i] = std::uint8_t(i * 7u + 5u);
+    for (std::size_t i = 0; i < pat_c.size(); ++i) pat_c[i] = std::uint8_t(i * 11u + 9u);
+
+    renderer.MemoryWrite(0x100, 0x110, pat_a.data());
+    got.assign(pat_a.size(), 0);
+    renderer.MemoryRead(0x100, 0x110, got.data());
+    Check(got == pat_a, "Cached MemoryRead matches first range");
+
+    renderer.MemoryWrite(0x100, 0x120, pat_b.data());
+    got.assign(pat_b.size(), 0);
+    renderer.MemoryRead(0x100, 0x120, got.data());
+    Check(got == pat_b, "Cached MemoryRead matches resized second range");
+
+    bool called = false;
+    std::vector<std::uint8_t> async_got;
+    renderer.MemoryWrite(0x100, 0x108, pat_c.data());
+    const bool queued = renderer.AsyncMemoryRead(
+        0x100, 0x108, [&](std::uint32_t b0, std::uint32_t b1, const std::uint8_t* src) {
+            called = (b0 == 0x100 && b1 == 0x108);
+            async_got.assign(src, src + std::size_t(b1 - b0) * 256u);
+        });
+    Check(queued, "AsyncMemoryRead queues without blocking");
+    renderer.Kick();
+    got.assign(256, 0);
+    renderer.MemoryRead(0x100, 0x101, got.data());  // retires submitted slot
+    Check(called && async_got == pat_c, "AsyncMemoryRead callback returns exact bytes");
+}
+
 int main() {
     HdrColorMath();
     std::string error;
@@ -1188,6 +1314,8 @@ int main() {
     ScissoredDateSetup(*renderer);
     TargetScaleRules(*renderer);
     SpriteRepeatAndAtlasOvershoot(*renderer);
+    SimplifyAlphaTestExactness(*renderer);
+    CachedAndAsyncMemoryRead(*renderer);
     VideoYuv420Shader(*gpu);
     if (g_failures) std::printf("gpu renderer tests: %d failed\n", g_failures);
     else std::printf("gpu renderer tests: all passed (%s)\n", gpu->Describe().c_str());

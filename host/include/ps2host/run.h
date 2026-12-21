@@ -203,6 +203,12 @@ std::string GpuCaptureScreen(const std::string& dir);
 bool GpuShownPicture(std::vector<u32>* pixels, u32* width, u32* height);
 void SavePicture(const std::string& path, const std::vector<u32>& pixels, u32 width, u32 height);
 bool GpuPrimary();
+/* Non-blocking real-time readback of a small depth rectangle from the most
+   recent completed GPU depth snapshot (returns false in virtual time, without
+   the GPU renderer, when disabled via PS2HOST_SYNC_READBACK=1, or before the
+   first snapshot completes). */
+bool TryAsyncGsDepthReadback(u32 bp, u32 bw, u32 psm, u32 sx, u32 sy, u32 w, u32 h,
+                             u8* out, std::size_t out_bytes);
 /* The GPU renderer's internal resolution, now (a GS replay's; a run takes
    the "resolution" setting between frames). */
 void GpuSetScale(u32 scale);

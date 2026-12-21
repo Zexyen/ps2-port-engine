@@ -895,6 +895,77 @@ void Vif1WorkerOrdersBurstCleanly() {
     Check(ok, "VIF1 worker batch-drains command bursts in strict FIFO order");
 }
 
+void GsTouchWrappedReadbackIsExact() {
+    using namespace ps2host::gs;
+    Gs g;
+    std::vector<std::pair<u32, u32>> ranges;
+    g.on_memory = [&](u32 begin, u32 end, bool write) {
+        Check(!write, "Gs::Touch readback passes write=false");
+        ranges.emplace_back(begin, end);
+    };
+    g.WriteRegister(0x50, u64(0x1180u) | (u64(10u) << 16) | (u64(PSMZ32) << 24));  // BITBLTBUF
+    g.WriteRegister(0x51, u64(2047u) | (u64(2047u) << 16));                          // TRXPOS
+    g.WriteRegister(0x52, u64(1u) | (u64(4u) << 32));                                // TRXREG (1x4)
+    g.WriteRegister(0x53, 1u);                                                       // TRXDIR = Local -> Host
+    u32 total_blocks = 0;
+    bool hit_shadow = false;
+    for (const auto& [b0, b1] : ranges) {
+        total_blocks += (b1 > b0 ? b1 - b0 : 0);
+        if (b0 < 0x3D40u && 0x3B40u < b1) hit_shadow = true;
+    }
+    Check(!ranges.empty() && total_blocks <= 4u && !hit_shadow,
+          "Gs::Touch wrapped (2047,2047) 1x4 readback only touches wrapped blocks");
+}
+
+void Vif1GuessSurvivesMaskPath3FifoSequence() {
+    ps2host::Memory& m = ps2host::GuestMemory();
+    // Place one quadword of VIF1 NOPs in guest RAM for normal-mode DMA.
+    const u32 dma_buf = 0x00100000u;
+    const u32 nops[4] = {0, 0, 0, 0};
+    m.WriteBytes(dma_buf, reinterpret_cast<const u8*>(nops), sizeof nops);
+
+    auto write_fifo_cmd = [&](u32 cmd) {
+        m.Write(0x10005000u, cmd, 4);
+        m.Write(0x10005004u, 0u, 4);
+        m.Write(0x10005008u, 0u, 4);
+        m.Write(0x1000500Cu, 0u, 4);
+    };
+    auto start_vif1_nop_dma = [&] {
+        m.Write(0x10009010u, dma_buf, 4);
+        m.Write(0x10009020u, 1u, 4);
+        m.Write(0x10009000u, 0x101u, 4);
+    };
+
+    u64 g0 = 0, w0 = 0, g1 = 0, w1 = 0, g2 = 0, w2 = 0;
+    ps2host::Vif1Guesses(&g0, &w0);
+
+    // 1) Pre-worker (simulates virtual time before --real-time-from):
+    //    MSKPATH3(1) via FIFO -> normal VIF1 DMA (records GIF_STAT with M3P=1)
+    //    -> MSKPATH3(0) via FIFO -> StartVif1Worker() -> normal VIF1 DMA -> read GIF_STAT.
+    Check(!ps2host::Vif1Async(), "Vif1GuessSurvivesMaskPath3FifoSequence starts before VIF1 worker");
+    write_fifo_cmd(0x06008000u);
+    start_vif1_nop_dma();
+    write_fifo_cmd(0x06000000u);
+    ps2host::StartVif1Worker();
+    start_vif1_nop_dma();
+    const u32 stat = u32(m.Read(0x10003020u, 4));
+    ps2host::JoinVif1("test");
+    ps2host::Vif1Guesses(&g1, &w1);
+    Check(w1 == w0 && (stat & 2u) == 0u,
+          "Vif1Guess does not report stale M3P across pre-worker to async worker transition");
+
+    // 2) Post-worker (with Vif1Async() == true): repeat sequence.
+    write_fifo_cmd(0x06008000u);
+    start_vif1_nop_dma();
+    write_fifo_cmd(0x06000000u);
+    start_vif1_nop_dma();
+    const u32 stat2 = u32(m.Read(0x10003020u, 4));
+    ps2host::JoinVif1("test");
+    ps2host::Vif1Guesses(&g2, &w2);
+    Check(w2 == w0 && (stat2 & 2u) == 0u,
+          "Vif1Guess does not report stale M3P after MSKPATH3 FIFO + VIF1 DMA sequence");
+}
+
 void GsLayoutsArePermutations() {
     using namespace ps2host::gs;
     struct Case { u32 psm, w, h, bw; };
@@ -5073,7 +5144,9 @@ int main() {
         ps2host::SetCustomLauncher({});
         Check(!ps2host::HasCustomLauncher(), "SetCustomLauncher({}) clears launcher");
     }
+    Vif1GuessSurvivesMaskPath3FifoSequence();
     Vif1WorkerOrdersBurstCleanly();
+    GsTouchWrappedReadbackIsExact();
 #if PS2HOST_VULKAN
     GpuBridgeCpuClutOverGpuTargetKeepsTextureReplacement();
     GpuBridgeContainingOffsetRepeatAndClamp();
