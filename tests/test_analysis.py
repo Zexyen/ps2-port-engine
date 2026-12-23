@@ -153,6 +153,43 @@ class TestSwitches(unittest.TestCase):
         a = ImageAnalyzer(struct.pack("<%dI" % len(words), *words), BASE, BASE)
         self.assertIsNone(a.jump_table(BASE + 0x20, 2))
 
+    def spilled(self, case_reg=16, slot=0x14):
+        code = [
+            0x27BDFFE0,     # 00 addiu $sp, $sp, -0x20
+            0x2C050002 | case_reg << 21,    # 04 sltiu $a1, $s0, 2
+            0xAFA50014,     # 08 sw $a1, 0x14($sp)
+            0x0C040018,     # 0C jal 0x60
+            NOP,            # 10
+            0x8FA50000 | slot,              # 14 lw $a1, slot($sp)
+            0x10A0000D,     # 18 beq $a1, $zero, 0x50
+            0x3C020010,     # 1C lui $v0, 0x0010
+            0x00101880,     # 20 sll $v1, $s0, 2
+            0x24420100,     # 24 addiu $v0, $v0, 0x0100
+            0x00621821,     # 28 addu $v1, $v1, $v0
+            0x8C640000,     # 2C lw $a0, 0($v1)
+            0x00800008,     # 30 jr $a0
+            NOP,            # 34
+            0x10000005, NOP,    # 38 case 0: b 0x50
+            0x10000003, NOP,    # 40 case 1: b 0x50
+            NOP, NOP,       # 48
+            JR_RA, 0x27BD0020,  # 50 default
+        ]
+        words = code + [NOP] * (0x18 - len(code)) + [JR_RA, NOP]
+        words += [NOP] * (0x40 - len(words)) + [BASE + 0x38, BASE + 0x40] + [NOP] * 32
+        return ImageAnalyzer(struct.pack("<%dI" % len(words), *words), BASE, BASE)
+
+    def test_the_bound_may_be_spilled_to_the_stack(self):
+        # The bound's test is kept in the stack over a call and reloaded for the
+        # branch (Armored Core 2's 0x00244CA8 and 0x001F5988).
+        a = self.spilled()
+        self.assertEqual(a.jump_table(BASE + 0x30, 4), [BASE + 0x38, BASE + 0x40])
+        a.run()
+        self.assertEqual(a.functions[BASE].end, BASE + 0x58)
+
+    def test_a_spill_of_something_else_is_not_the_bound(self):
+        self.assertIsNone(self.spilled(case_reg=17).jump_table(BASE + 0x30, 4))
+        self.assertIsNone(self.spilled(slot=0x10).jump_table(BASE + 0x30, 4))
+
     def test_the_bound_may_be_in_a_branch_to_the_block(self):
         # Nothing falls into the jump's block: it is reached by a bne whose delay slot
         # bounds the case (Armored Core 2's 0x001A88EC). A call between stops a plain walk.

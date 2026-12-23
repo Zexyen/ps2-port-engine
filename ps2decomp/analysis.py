@@ -327,6 +327,9 @@ class ImageAnalyzer:
                         break
                 else:
                     candidates.append((ins.rs, ins.imm))
+            elif m == "lw" and ins.rs == 29 and ins.rt in guards:
+                bound = self._spilled_bound(addr, ins.imm, cases)
+                break
             addr = self._before(addr)
             if addr is None:
                 break
@@ -341,6 +344,23 @@ class ImageAnalyzer:
                 return None             # not a table of code addresses after all
             targets.append(target)
         return targets
+
+    def _spilled_bound(self, load_addr: int, slot: int, cases):
+        """The bound whose test was kept in the stack at `slot` and is reloaded at
+        `load_addr`, or None. GCC tests the case once, early in the function, and
+        spills the result over calls: Armored Core 2's 0x00244CA8 and 0x001F5988
+        (`sltiu $a1, $s5, 15; sw $a1, 0x14($sp); ...; lw $a1, 0x14($sp); beq $a1, $zero`)."""
+        tested = None                   # the register the slot was stored from
+        for addr in range(load_addr - 4, self.base - 4, -4):
+            if self._is_prologue(addr):
+                break
+            ins = DISASM.decode(self.word_at(addr), addr)
+            if tested is None:
+                if ins.mnemonic == "sw" and ins.rs == 29 and ins.imm == slot:
+                    tested = ins.rt
+            elif ins.mnemonic == "sltiu" and ins.rt == tested:
+                return ins.imm if ins.rs in cases else None
+        return None
 
     def _before(self, addr: int):
         """Where the walk back from `addr` goes on: the instruction before it, or,
