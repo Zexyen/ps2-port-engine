@@ -1021,8 +1021,12 @@ void Drew(Bridge& b, Owned& o, u32 x0, u32 x1, u32 y1, u32 y0) {
 
 /* The pages of target `o` a primitive sampling it as a TW x TH texture can
    read, by its texture coordinates (a texel more each side, for bilinear
-   filtering); false where that is not known - the region modes, a texture
-   wider than the buffer, a vertex with Q not above 0. Perspective-correct
+   filtering); false where that is not known - the region modes, a vertex
+   with Q not above 0. A texture wider than the buffer has its columns past
+   the buffer's in the page rows below: those too (Silent Line's heat haze
+   lays the 640-wide picture over itself in 224 sprites, as a 1024x256
+   texture - taken for the whole image, it took in the depth buffer after row
+   448, and each sprite wrote both back and reloaded). Perspective-correct
    coordinates inside a triangle are weighted means of its vertices' S/Q and
    T/Q (weights the barycentrics times Q, all positive), so they lie between
    the vertices' least and greatest. */
@@ -1059,7 +1063,7 @@ bool CanOffsetSampleV(u64 clamp, const ps2gpu::GsVertex* v, std::size_t n) {
 bool SampledPages(const Owned& o, u64 clamp, u32 tw, u32 th, const ps2gpu::GsVertex* v, std::size_t n, Pages* out,
                   u32 t_offset = 0) {
     const u32 wms = u32(clamp & 3), wmt = u32(clamp >> 2 & 3);
-    if (wms > 1 || wmt > 1 || tw > std::max(1u, o.fbw) * 64 || !n) return false;
+    if (wms > 1 || wmt > 1 || !n) return false;
     const float t_bias = t_offset ? float(t_offset) / float(th) : 0.0f;
     float s0 = 0, s1 = 0, t0 = 0, t1 = 0;
     for (std::size_t i = 0; i < n; ++i) {
@@ -1085,6 +1089,11 @@ bool SampledPages(const Owned& o, u64 clamp, u32 tw, u32 th, const ps2gpu::GsVer
     u32 x0, x1, y0, y1;
     span(s0, s1, tw, wms, &x0, &x1);
     span(t0, t1, th, wmt, &y0, &y1);
+    const u32 buffer = std::max(1u, o.fbw) * 64;
+    if (x1 > buffer) {
+        x0 = 0;
+        y1 += (x1 - 1) / buffer * (Is16(o.psm) ? 64 : 32);
+    }
     const u32 oy0 = y0 + t_offset;
     const u32 oy1 = o.height ? std::min(y1 + t_offset, o.height) : y1 + t_offset;
     *out = PagesOf(o, x0, x1, oy0, std::max(oy1, oy0 + 1));

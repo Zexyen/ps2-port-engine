@@ -4782,6 +4782,67 @@ void GpuBridgeContainingOffsetRepeatAndClamp() {
           "Wrapping REPEAT (t > 1) skips Containing and wraps modulo th");
 }
 
+// Regression test for a target sampling itself as a texture wider than its
+// buffer (Silent Line's heat haze: 640 pixels as a 1024x256 texture, 224
+// sprites). The image also takes in the depth buffer after its row 448: each
+// sprite's Z there must not write both back and reload the image for the next.
+void GpuBridgeWideSelfSampleKeepsImage() {
+    using namespace ps2host::gs;
+
+    Gs& g = TheGs();
+    const auto xyz = [](u32 x, u32 y) { return (u64(x) << 4) | ((u64(y) << 4) << 16) | (u64(0xFFFFF) << 32); };
+    const auto st = [](float s, float t) {
+        u32 a = 0, b = 0;
+        std::memcpy(&a, &s, sizeof a);
+        std::memcpy(&b, &t, sizeof b);
+        return u64(a) | (u64(b) << 32);
+    };
+    const u64 q1 = u64(0x3F800000u) << 32;
+
+    g.WriteRegister(0x18, 0);               // XYOFFSET_1 = (0, 0)
+    g.WriteRegister(0x47, 0x30000);         // TEST_1: ZTST ALWAYS
+    g.WriteRegister(0x4E, 0x8Cull | (1ull << 24) | (1ull << 32));       // ZBUF_1: 0x8C (row 448), Z24, masked
+    g.WriteRegister(0x4C, (u64(10) << 16) | (u64(PSMCT32) << 24));      // FRAME_1: 0, 640 wide
+    g.WriteRegister(0x40, (u64(639) << 16) | (u64(511) << 48));
+    g.WriteRegister(0x00, 6ull);
+    g.WriteRegister(0x01, q1 | 0x800000FFull);                          // red over all 512 rows
+    g.WriteRegister(0x05, xyz(0, 0));
+    g.WriteRegister(0x05, xyz(640, 512));
+
+    g.WriteRegister(0x4E, 0x8Cull | (1ull << 24));                      // Z written
+    g.WriteRegister(0x40, (u64(639) << 16) | (u64(223) << 48));
+    g.WriteRegister(0x06, (u64(10) << 14) | (u64(PSMCT32) << 20) | (u64(10) << 26) | (u64(8) << 30) |
+                              (u64(1) << 34) | (u64(1) << 35));         // TEX0_1: the target, 1024x256, DECAL
+    g.WriteRegister(0x08, 0ull);            // CLAMP_1 = REPEAT
+    g.WriteRegister(0x14, 0ull);
+    g.WriteRegister(0x00, 6ull | (1ull << 4));
+    std::FILE* const out = g.trace_out;
+    std::FILE* const trace = std::tmpfile();
+    Check(trace != nullptr, "a trace file");
+    if (!trace) return;
+    g.trace_out = trace;
+    g.trace = true;
+    for (u32 y = 0; y < 64; y += 16) {
+        g.WriteRegister(0x01, q1 | 0x80808080ull);
+        g.WriteRegister(0x02, st(0.0f, float(y) / 256.0f));
+        g.WriteRegister(0x05, xyz(0, y));
+        g.WriteRegister(0x02, st(40.0f / 1024.0f, float(y + 16) / 256.0f));
+        g.WriteRegister(0x05, xyz(40, y + 16));
+    }
+    g.Finish();
+    g.trace = false;
+    g.trace_out = out;
+    std::rewind(trace);
+    int reloads = 0;
+    for (char line[512]; std::fgets(line, sizeof line, trace);) reloads += std::strncmp(line, "[gpu] reload C 0/10/00", 22) == 0;
+    std::fclose(trace);
+    std::printf("  wide self-sample: %d reloads of the target over 4 sprites (expect 0)\n", reloads);
+    Check(reloads == 0, "a target sampled as a wider texture is not reloaded for Z past the rows read");
+    if (g.on_memory) g.on_memory(0, 0x1180, false);
+    const u32 px = g.memory.Read(0, 10, 20, 40, PSMCT32);
+    Check((px & 0xFFu) > 200u && ((px >> 8) & 0xFFFFu) == 0, "the self-sampled target keeps its picture");
+}
+
 // Regression test for line/point alignment at >=2x internal resolution:
 // On upscaled targets, sprites occupy GS pixel cell [n, n + 1) (mapped to
 // [(n + 0.5)*k, (n + 1.5)*k) by gs.vert). Line borders and points must occupy
@@ -5150,6 +5211,7 @@ int main() {
 #if PS2HOST_VULKAN
     GpuBridgeCpuClutOverGpuTargetKeepsTextureReplacement();
     GpuBridgeContainingOffsetRepeatAndClamp();
+    GpuBridgeWideSelfSampleKeepsImage();
     GpuBridgeUpscaledLineAndPointAlignment();
 #endif
     std::printf(g_failures ? "host tests: %d failed\n" : "host tests: all passed\n", g_failures);

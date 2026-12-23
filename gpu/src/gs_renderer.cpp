@@ -5041,7 +5041,8 @@ void VulkanGsRenderer::DrawTriangles(const GsDrawState& in_state, const GsVertex
                             int* a, int* b) {
                 if (mode == 1) lo = std::clamp(lo, 0, size - 1), hi = std::clamp(hi, 0, size - 1);
                 else if (mode == 2) lo = std::clamp(lo, int(min), int(max)), hi = std::clamp(hi, int(min), int(max));
-                else if (mode == 3 || lo < 0 || hi >= size) return false;
+                else if (mode == 3) return false;
+                else if (lo < 0 || hi >= size) lo = 0, hi = size - 1;     // (wraps: this axis whole, the other as it is)
                 *a = lo;
                 *b = hi;
                 return true;
