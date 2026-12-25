@@ -5673,8 +5673,12 @@ void VulkanGsRenderer::Flush() {
             // Barriers and copies cannot go inside a rendering pass: a batch
             // needing one, or drawing elsewhere, ends the open pass first.
             // MSAA: into the pair's twins - not a draw reading its own target or DATE's (single-sampled)
+            // - and not a sprite while the twins are stale: no edges to smooth, and filling them again for it costs
+            // the whole image (text whose every letter follows its shader-blended shadow: over 100 times a frame).
+            const bool twins_now = t->msaa && !t->msaa_stale && depth->msaa && !depth->msaa_stale;
             const bool msaa = msaa_samples_ > 1 && !defer_passes_ && g_vk_path != kVk12RenderPass && !state_.date &&
-                              !copy_first && !shader_blend && source != t && Twins(*t, *depth);
+                              !copy_first && !shader_blend && source != t && (!state_.sprite_prim || twins_now) &&
+                              Twins(*t, *depth);
             const bool outside = state_.date || copy_first ||
                                  (source && source->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             if (outside || open_target_ != t || open_depth_ != depth || open_msaa_ != msaa)
@@ -6299,16 +6303,17 @@ std::string GpuProfileReport() {
 }
 
 std::string RendererCounters() {
-    static std::uint64_t last[7] = {};
-    const std::uint64_t now[7] = {g_barriers, g_transitions, g_dispatches, g_draws, g_passes, g_feedback, g_feedback_blend};
+    static std::uint64_t last[8] = {};
+    const std::uint64_t now[8] = {g_barriers, g_transitions, g_dispatches, g_draws, g_passes, g_feedback, g_feedback_blend,
+                                  g_msaa_expands};
     char text[240];
     std::snprintf(text, sizeof text, "%llu barriers, %llu transitions, %llu dispatches, %llu draws, %llu passes, "
-                  "%llu feedback copies (%llu for blending alone)",
+                  "%llu feedback copies (%llu for blending alone), %llu MSAA twins filled again",
                   (unsigned long long)(now[0] - last[0]), (unsigned long long)(now[1] - last[1]),
                   (unsigned long long)(now[2] - last[2]), (unsigned long long)(now[3] - last[3]),
                   (unsigned long long)(now[4] - last[4]), (unsigned long long)(now[5] - last[5]),
-                  (unsigned long long)(now[6] - last[6]));
-    for (int i = 0; i < 7; ++i) last[i] = now[i];
+                  (unsigned long long)(now[6] - last[6]), (unsigned long long)(now[7] - last[7]));
+    for (int i = 0; i < 8; ++i) last[i] = now[i];
     static std::uint64_t last_ends[kEndWhys] = {};
     char ends[160];
     std::snprintf(ends, sizeof ends, "; passes ended by: alpha test %llu, own copy %llu, a source %llu, target %llu, "
