@@ -502,6 +502,36 @@ void Multisampled(ps2gpu::GsRenderer& renderer) {
                 pixels[300 * 512 + 300]);
     Check(inside == Rgba(200, 100, 50, 0x80), "MSAA: a draw resolved into its target");
     Check(outside == pixels[300 * 512 + 300], "MSAA: what the target held kept");
+    // Text in sprites, each letter after its shadow (blended in the shader: single-sampled) - the twins not filled
+    // again for every letter, and once for the triangles after, over the letters.
+    ps2gpu::GsDrawState letter = state, shadow = state;
+    letter.sprite_prim = shadow.sprite_prim = true;
+    shadow.blend = true;
+    shadow.a = ps2gpu::BlendColour::Zero;
+    shadow.b = ps2gpu::BlendColour::Source;
+    shadow.c = ps2gpu::BlendAlpha::Fix;
+    shadow.d = ps2gpu::BlendColour::Dest;
+    shadow.fix = 0xC8;
+    auto expansions = [] {
+        const std::string counts = ps2gpu::RendererCounters();
+        const std::size_t end = counts.find(" MSAA twins filled again");
+        return end == std::string::npos ? -1 : std::atoi(counts.c_str() + counts.rfind(' ', end - 1) + 1);
+    };
+    expansions();
+    for (int i = 0; i < 20; ++i) {
+        const float x = float(120 + i * 16);
+        Rect(renderer, shadow, x + 1, 121, x + 9, 129, Rgba(40, 40, 40, 0x80));
+        Rect(renderer, letter, x, 120, x + 8, 128, Rgba(10, 220, 30, 0x80));
+    }
+    Check(Pixel8(renderer, 0x1A0, 124, 124) == Rgba(10, 220, 30, 0x80), "MSAA: a letter over its shadow");
+    const int for_letters = expansions();
+    Rect(renderer, state, 122, 122, 126, 126, Rgba(1, 2, 3, 0x80));
+    Check(Pixel8(renderer, 0x1A0, 124, 124) == Rgba(1, 2, 3, 0x80), "MSAA: triangles over the letters");
+    Check(Pixel8(renderer, 0x1A0, 121, 121) == Rgba(10, 220, 30, 0x80), "MSAA: the letters kept under them");
+    const int for_triangles = expansions();
+    std::printf("  msaa: twins filled again %d times for 20 letters, %d for triangles after\n", for_letters, for_triangles);
+    Check(for_letters == 0, "MSAA: sprites do not fill the stale twins again");
+    Check(for_triangles == 1, "MSAA: triangles after them do, once");
     ps2gpu::SetGpuMsaa(1);
     renderer.Kick();
     // ...and as a game goes: memory into the target, a draw, the target back into memory - the same bytes with MSAA
