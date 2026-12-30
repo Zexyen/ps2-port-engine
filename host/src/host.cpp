@@ -392,7 +392,28 @@ std::size_t g_overlay_count = 0;
 // OverrideInOverlay's: (overlay name, address) -> the host's function.
 std::map<std::pair<std::string, u32>, FunctionEntry> g_overlay_overrides;
 
+// Whether the overlay's function `index` is in memory: its first bytes there are the original's.
+bool InMemory(const OverlayEntry& o, std::size_t index) {
+    const FunctionEntry& f = o.table[index];
+    const u32 length = f.size && f.size < 16 ? f.size : 16;
+    const u8* here = GuestMemory().Translate(f.address, length);
+    return here && std::memcmp(here, o.checks + 4 * index, length) == 0;
+}
+
+std::vector<int> g_overlay_loaded;      // by overlay: how many of its functions are in memory, -1 not counted yet
+
+int FunctionsInMemory(std::size_t overlay) {
+    int& loaded = g_overlay_loaded[overlay];
+    if (loaded < 0) {
+        loaded = 0;
+        for (std::size_t i = 0; i < g_overlays[overlay].count; ++i) loaded += InMemory(g_overlays[overlay], i);
+    }
+    return loaded;
+}
+
 const FunctionEntry* FindInOverlay(u32 address, bool* in_overlay) {
+    const FunctionEntry* found = nullptr;
+    std::size_t found_in = 0;
     for (std::size_t i = 0; i < g_overlay_count; ++i) {
         const OverlayEntry& o = g_overlays[i];
         if (address < o.start || address >= o.end) continue;
@@ -400,19 +421,18 @@ const FunctionEntry* FindInOverlay(u32 address, bool* in_overlay) {
         const FunctionEntry* end = o.table + o.count;
         const FunctionEntry* at = std::lower_bound(
             o.table, end, address, [](const FunctionEntry& e, u32 a) { return e.address < a; });
-        if (at == end || at->address != address) continue;
-        const u32* check = o.checks + 4 * (at - o.table);
-        const u32 length = at->size && at->size < 16 ? at->size : 16;
-        const u8* here = GuestMemory().Translate(address, length);
-        if (here && std::memcmp(here, check, length) == 0) {
-            if (!g_overlay_overrides.empty()) {
-                const auto mine = g_overlay_overrides.find({o.name, address});
-                if (mine != g_overlay_overrides.end()) return &mine->second;
-            }
-            return at;
-        }
+        if (at == end || at->address != address || !InMemory(o, std::size_t(at - o.table))) continue;
+        // Two overlays can have functions here that start with the same bytes, so
+        // the one with more of its functions in memory is the one that's loaded.
+        if (found && FunctionsInMemory(i) <= FunctionsInMemory(found_in)) continue;
+        found = at;
+        found_in = i;
     }
-    return nullptr;
+    if (found && !g_overlay_overrides.empty()) {
+        const auto mine = g_overlay_overrides.find({g_overlays[found_in].name, address});
+        if (mine != g_overlay_overrides.end()) return &mine->second;
+    }
+    return found;
 }
 
 const FunctionEntry* Find(u32 address) {
@@ -527,6 +547,7 @@ bool HasOverlay(const char* name) {
 
 void CodeChanged() {
     if (!g_overlay_count) return;           // the executable's code never moves
+    g_overlay_loaded.assign(g_overlay_count, -1);
     for (CachedCall& line : g_call_cache) line = CachedCall{};
 }
 
