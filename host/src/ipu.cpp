@@ -307,7 +307,10 @@ public:
         bool source_on;
         bool ran_dry = false;           // it wanted more than channel 4 has left to send
 
-        explicit Reader(Ipu& unit) : ipu(unit), bit(unit.bp), source(unit.to), source_on(unit.to_running) {}
+        explicit Reader(Ipu& unit) : ipu(unit), bit(unit.bp), source(unit.to), source_on(unit.to_running) {
+            // only a tag this walk reads can unstall it, an old one's memory gets reused while we wait
+            source.tag_seen = false;
+        }
 
         const Qword& At(std::size_t index) {
             if (index < ipu.buffer.size()) return ipu.buffer[index];
