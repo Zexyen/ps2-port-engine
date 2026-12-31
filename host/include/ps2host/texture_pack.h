@@ -47,6 +47,7 @@ struct Image {
     std::uint32_t format = 0, width = 0, height = 0, levels = 1;
     std::vector<std::uint8_t> data;
     std::shared_ptr<const Image> material;      // its _n file's, if it has one (above)
+    bool over = false;                          // MakePatch's: drawn over the texture's own texels
 };
 enum Format : std::uint32_t { kRgba8 = 0, kBc1 = 1, kBc2 = 2, kBc3 = 3, kBc7 = 4 };
 
@@ -99,6 +100,12 @@ bool SetOverride(const std::string& name, const std::uint8_t* png, std::size_t b
    down, alpha as the GS's) as an image, its smaller levels made - kept to
    use (SetOverride below) as often as the game likes, no work again. */
 std::shared_ptr<const Image> MakeImage(std::vector<std::uint32_t> rgba, std::uint32_t width, std::uint32_t height);
+/* An image for an override that only changes a part of a texture that's mostly the game's: the texture's own texels show
+   through where it's clear. It has to be the texture's size, and the texture one with a CLUT and no region. */
+std::shared_ptr<const Image> MakePatch(std::vector<std::uint32_t> rgba, std::uint32_t width, std::uint32_t height);
+/* `patch` over the texture `name` names, which TEX0 describes: null if it can't be. Made once for each texture. */
+std::shared_ptr<const Image> Patched(const std::shared_ptr<const Image>& patch, const Name& name,
+                                     const gs::Memory& memory, std::uint64_t tex0, const std::uint32_t* clut);
 /* That image for the texture `name` names (as SetOverride's PNG); null
    clears it. False for a name that cannot be read. */
 bool SetOverride(const std::string& name, std::shared_ptr<const Image> image);

@@ -796,6 +796,7 @@ struct Overrides {
     std::mutex lock;
     std::unordered_map<Name, std::shared_ptr<const Image>, NameHash> images;
     std::unordered_map<const void*, std::shared_ptr<const Image>> decoded;     // by the PNG's address
+    std::unordered_map<Name, std::pair<std::weak_ptr<const Image>, std::shared_ptr<const Image>>, NameHash> patched;
     u64 next_id = 1ull << 40;           // past any pack file's id
 };
 Overrides& TheOverrides() {
@@ -850,6 +851,46 @@ std::shared_ptr<const Image> MakeImage(std::vector<u32> rgba, u32 width, u32 hei
     Overrides& o = TheOverrides();
     std::lock_guard<std::mutex> hold(o.lock);
     image->id = o.next_id++;
+    return image;
+}
+
+std::shared_ptr<const Image> MakePatch(std::vector<u32> rgba, u32 width, u32 height) {
+    const std::shared_ptr<const Image> image = MakeImage(std::move(rgba), width, height);
+    if (!image) return nullptr;
+    auto patch = std::make_shared<Image>(*image);
+    patch->over = true;
+    return patch;
+}
+
+std::shared_ptr<const Image> Patched(const std::shared_ptr<const Image>& patch, const Name& name, const gs::Memory& memory,
+                                     u64 tex0, const u32* clut) {
+    const u32 psm = Bits(tex0, 20, 6), width = 1u << Bits(tex0, 26, 4), height = 1u << Bits(tex0, 30, 4);
+    const PsmInfo f = FormatOf(psm);
+    if (!f.known || !f.pal || name.region_w || name.region_h || patch->width != width || patch->height != height) return nullptr;
+    Overrides& o = TheOverrides();
+    {
+        std::lock_guard<std::mutex> hold(o.lock);
+        const auto found = o.patched.find(name);
+        if (found != o.patched.end() && found->second.first.lock() == patch) return found->second.second;
+    }
+    const u32* entries = f.pal == 16 ? clut + (Bits(tex0, 56, 5) * 16) % 256 : clut;
+    std::vector<u32> rgba(std::size_t(width) * height);
+    for (u32 y = 0; y < height; ++y)
+        for (u32 x = 0; x < width; ++x) {
+            const std::size_t i = std::size_t(y) * width + x;
+            u32 top, texel = entries[memory.Read(Bits(tex0, 0, 14), Bits(tex0, 14, 6), x, y, psm) & (f.pal - 1)];
+            std::memcpy(&top, patch->data.data() + i * 4, 4);
+            const u32 a = std::min(top >> 24, 0x80u);
+            u32 mixed = 0;
+            for (u32 shift = 0; shift < 32; shift += 8) {
+                const u32 over = shift == 24 ? 0x80 : (top >> shift) & 0xFF;
+                mixed |= (over * a + ((texel >> shift) & 0xFF) * (0x80 - a)) / 0x80 << shift;
+            }
+            rgba[i] = mixed;
+        }
+    std::shared_ptr<const Image> image = MakeImage(std::move(rgba), width, height);
+    std::lock_guard<std::mutex> hold(o.lock);
+    o.patched[name] = {patch, image};
     return image;
 }
 

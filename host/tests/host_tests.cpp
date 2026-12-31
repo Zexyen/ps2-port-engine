@@ -4702,6 +4702,42 @@ void GpuBridgeCpuClutOverGpuTargetKeepsTextureReplacement() {
     Check(((px_gpu >> 16) & 0xFFu) > 200u && (px_gpu & 0xFFu) < 40u,
           "GPU-rendered CLUT without CPU overwrite still reads GPU-drawn colors");
 
+    const auto draw = [&](u64 tex0, u64 clamp) {
+        g.WriteRegister(0x08, clamp);
+        g.WriteRegister(0x06, tex0);
+        g.WriteRegister(0x03, 0);
+        g.WriteRegister(0x05, xy(0, 0));
+        g.WriteRegister(0x03, (u64(64) << 4) | (u64(64) << 20));
+        g.WriteRegister(0x05, xy(64, 64));
+        g.Finish();
+        if (g.on_memory) g.on_memory(0, 64, false);
+    };
+
+    // 5. A patch that's clear in its right half leaves the texture's own red there.
+    std::vector<u32> half(64u * 64u, 0u);
+    for (u32 i = 0; i < 64u * 64u; ++i)
+        if (i % 64u < 32u) half[i] = 0x8000FF00u;
+    const auto patch = tp::MakePatch(half, 64, 64);
+    Check(patch && tp::SetOverride(name4.Text(), patch), "SetOverride registers a patch");
+    draw(tex0_4, 5ull);
+    const u32 patched = g.memory.Read(0, 1, 16, 16, PSMCT32), own = g.memory.Read(0, 1, 48, 16, PSMCT32);
+    Check(((patched >> 8) & 0xFFu) > 200u && (patched & 0xFFu) < 40u, "a patch is drawn where it has something");
+    Check((own & 0xFFu) > 200u && ((own >> 8) & 0xFFu) < 40u, "a patch leaves the rest of the texture");
+
+    // 6. An 18x22 icon uploaded into a part of blocks the GPU drew, and kept to by REGION_CLAMP, can be replaced. Not when
+    //    the region goes on into what the GPU drew.
+    const u32 tbp_icon = 0x3C00u;
+    upload_rect(tbp_icon, 2, PSMT8, 18, 22, std::vector<u32>(18u * 22u / 4u, 0x02020202u));
+    const u64 tex0_icon = (tex0_8 & ~u64(0x3FFF)) | tbp_icon;
+    const auto region = [](u32 w, u32 h) { return 0xAull | u64(w - 1) << 14 | u64(h - 1) << 34; };
+    for (const u32 w : {18u, 40u}) {
+        const tp::Name icon = tp::NameOf(g.memory, tex0_icon, region(w, 22), 0ull, clut8_full.data());
+        Check(tp::SetOverride(icon.Text(), green_img), "SetOverride registers a region");
+        draw(tex0_icon, region(w, 22));
+        const bool replaced = ((g.memory.Read(0, 1, 8, 8, PSMCT32) >> 8) & 0xFFu) > 200u;
+        Check(replaced == (w == 18u), w == 18u ? "an icon in blocks the GPU drew is replaced" : "a region the GPU drew isn't");
+    }
+
     tp::ClearOverrides();
 }
 
