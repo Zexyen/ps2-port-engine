@@ -5068,6 +5068,89 @@ void GpuBridgeUpscaledLineAndPointAlignment() {
     fs::remove_all(tmp_dir, ec);
 }
 
+// What Armored Core: Nexus, Nine Breaker and Last Raven do to a picture between drawing and showing it. Each step went
+// through local memory, so it was shown at 1x whatever the internal resolution.
+void GpuBridgeKeepsTheScaleUntilShown() {
+    using namespace ps2host::gs;
+    namespace fs = std::filesystem;
+    constexpr u32 kScale = 3, kRed = 0x0000FF, kGreen = 0x00FF00, kBlue = 0xFF0000;
+    Gs& g = TheGs();
+    const fs::path dir = fs::temp_directory_path() / "ps2host_keeps_scale_test";
+    std::error_code ec;
+    ps2host::GpuSetScale(kScale);
+    g.WriteRegister(0x18, 0);                 // XYOFFSET_1
+    g.WriteRegister(0x47, 0);                 // TEST_1: off
+    g.WriteRegister(0x4E, 1ull << 32);        // ZBUF_1: ZMSK=1
+    g.WriteRegister(0x40, (u64(511) << 16) | (u64(223) << 48));
+    g.ApplyPrivileged(0x0000, 0x2ull);        // PMODE: EN2=1
+    g.ApplyPrivileged(0x0090, u64(8) << 9);   // DISPFB2: FBP=0, FBW=8, PSMCT32
+    g.ApplyPrivileged(0x00A0, (u64(511) << 32) | (u64(223) << 44));       // DISPLAY2: 512 x 224
+
+    const auto xy = [](u32 x, u32 y) { return (u64(x) << 4) | ((u64(y) << 4) << 16); };
+    const auto into = [&](u32 fbp, u32 psm) { g.WriteRegister(0x4C, fbp | (u64(8) << 16) | (u64(psm) << 24)); };
+    const auto draw = [&](u64 prim, u32 colour, std::initializer_list<u64> corners) {
+        g.WriteRegister(0x00, prim);
+        g.WriteRegister(0x01, (u64(0x3F800000) << 32) | 0x80000000u | colour);
+        for (const u64 corner : corners) g.WriteRegister(0x05, corner);
+    };
+    // a slanted edge, which only has steps finer than a GS pixel if it's still as it was drawn
+    const auto scene = [&](u32 colour) {
+        draw(6, 0, {xy(0, 0), xy(512, 224)});
+        draw(3, colour, {xy(100, 20), xy(300, 40), xy(120, 200)});
+    };
+    const auto check = [&](u32 colour, u32 small, const char* what) {
+        g.Finish();
+        fs::remove_all(dir, ec);
+        fs::create_directories(dir, ec);
+        ps2host::GpuCaptureScreen(dir.string());
+        u32 width = 0;
+        std::vector<u32> bgra(std::size_t(512 * kScale) * 224 * kScale);
+        if (std::FILE* f = std::fopen((dir / "screen.bmp").string().c_str(), "rb")) {
+            std::int32_t height = 0;
+            std::fseek(f, 18, SEEK_SET);
+            if (std::fread(&width, 4, 1, f) != 1 || std::fread(&height, 4, 1, f) != 1 || height >= 0) width = 0;
+            std::fseek(f, 54, SEEK_SET);
+            if (std::fread(bgra.data(), 4, bgra.size(), f) != bgra.size()) width = 0;
+            std::fclose(f);
+        }
+        Check(width == 512 * kScale, what);
+        if (width != 512 * kScale) return;
+        const auto at = [&](u32 x, u32 y) {
+            const u32 c = bgra[std::size_t(y * kScale) * width + x * kScale];
+            return ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF);
+        };
+        Check(at(150, 80) == colour && at(405, 155) == small, what);
+        u32 finer = 0;
+        for (u32 y = 0; y < 224 * kScale; ++y)
+            for (u32 x = 0; x < 350 * kScale; ++x)      // (short of the small sprites, which have fine edges too)
+                finer += bgra[std::size_t(y) * width + x] !=
+                         bgra[std::size_t(y / kScale * kScale) * width + x / kScale * kScale];
+        Check(finer > 100, what);
+    };
+
+    into(0, PSMCT24);
+    scene(kRed);
+    check(kRed, 0, "drawn in 24 bits, shown as 32");
+    into(0, PSMCT32);
+    draw(6, kGreen, {xy(400, 150), xy(410, 160)});
+    check(kRed, kGreen, "drawn in 24 bits, then drawn over in 32");
+    scene(kGreen);
+    check(kGreen, 0, "drawn over whole in 32 bits");
+    into(0, PSMCT24);
+    draw(6, kRed, {xy(400, 150), xy(410, 160)});
+    check(kGreen, kRed, "drawn in 32 bits, then drawn over in 24");
+    into(0x38, PSMCT32);
+    scene(kBlue);
+    g.WriteRegister(0x50, 0x700ull | (u64(8) << 16) | (u64(8) << 48));    // BITBLTBUF: 0x700 to 0, both 8 wide, CT32
+    g.WriteRegister(0x51, 0);
+    g.WriteRegister(0x52, 512ull | (u64(224) << 32));
+    g.WriteRegister(0x53, 2);
+    check(kBlue, 0, "drawn in one buffer, copied to the one shown");
+
+    ps2host::GpuSetScale(1);
+    fs::remove_all(dir, ec);
+}
+
 // Regression test for AC2 (Phobos #88): textured 3D strips drawn with TEX0 = 0
 // (tbp=0, tbw=0, psm=0, 1x1) while drawing into FBP 0. Draws outside block 0
 // (including the same y < 32 row band and other pixels inside page 0) must not
@@ -5296,6 +5379,7 @@ int main() {
     GpuBridgeCpuClutOverGpuTargetKeepsTextureReplacement();
     GpuBridgeContainingOffsetRepeatAndClamp();
     GpuBridgeUpscaledLineAndPointAlignment();
+    GpuBridgeKeepsTheScaleUntilShown();
     GpuBridgeSingleBlockTex0NoSpuriousWriteBacks();
 #endif
     std::printf(g_failures ? "host tests: %d failed\n" : "host tests: all passed\n", g_failures);

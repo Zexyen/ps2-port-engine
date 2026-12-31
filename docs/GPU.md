@@ -173,7 +173,9 @@ proved itself in PCSX2's hardware renderers, made smaller:
      format (Burnout 3's reflection buffers at 0x16B-0x1A7, the race's blur
      and glow passes in its depth buffer's memory at 0xD2) is swizzled into
      the GPU's copy and the other unswizzled from it - on the GPU, waiting
-     for nothing;
+     for nothing. That copy is at 1x, so where the two are the same buffer in
+     24 and 32 bits, or a local copy moved one to the other, the pixels at the
+     internal resolution are taken over too (`TargetRowsFromTarget`);
    * *submission*: each frame's recorded work is handed to the GPU at the
      frame's end without waiting (`GsRenderer::Kick`, `VulkanGpu::Flush`,
      three command buffers in turn, each with its own fence and vertex

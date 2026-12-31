@@ -479,6 +479,16 @@ public:
         (void)first_row, (void)rows, (void)first_col, (void)end_col;
         TargetFromMemory(fbp, fbw, psm, width, height);
     }
+    /* Memory only passes a picture from one target to another at the PS2's size: from a 24-bit one to a 32-bit one over
+       the same memory, or by a local copy. After TargetFromMemory or TargetRowsFromMemory, this takes the pixels of
+       target (from_fbp, fbw, from_psm) at the internal resolution, in the same rows and columns, wherever memory agrees
+       with their colour. The alpha is memory's. */
+    virtual void TargetRowsFromTarget(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm, std::uint32_t from_fbp,
+                                      std::uint32_t from_psm, std::uint32_t first_row, std::uint32_t rows,
+                                      std::uint32_t first_col, std::uint32_t end_col) {
+        (void)fbp, (void)fbw, (void)psm, (void)from_fbp, (void)from_psm;
+        (void)first_row, (void)rows, (void)first_col, (void)end_col;
+    }
     virtual void DepthRowsFromMemory(std::uint32_t zbp, std::uint32_t width, std::uint32_t height, std::uint32_t fbw,
                                      std::uint32_t zpsm, std::uint32_t first_row, std::uint32_t rows) {
         (void)first_row, (void)rows;

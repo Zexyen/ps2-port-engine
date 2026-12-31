@@ -838,6 +838,14 @@ void ApplyPatch(Bridge& b) {
     ++b.patches;
 }
 
+/* A colour buffer's image in the other of the 24- and 32-bit formats, null if there isn't one. */
+const Owned* TwinOf(const Bridge& b, u32 fbp, u32 fbw, u32 psm) {
+    if (psm != gs::PSMCT32 && psm != gs::PSMCT24) return nullptr;
+    const u32 twin = psm == gs::PSMCT32 ? gs::PSMCT24 : gs::PSMCT32;
+    const auto found = b.owned.find(std::make_tuple(fbp, fbw, twin, false));
+    return found != b.owned.end() ? &found->second : nullptr;
+}
+
 /* A target or depth buffer about to be drawn into or sampled: up to date with
    memory and whatever else the GPU drew over its blocks - for a `draw` into
    its first `rows` rows, only if it is stale there. */
@@ -905,11 +913,12 @@ Owned& Use(Bridge& b, u32 fbp, u32 fbw, u32 psm, bool depth, u32 width, u32 heig
         // A 32-bit image stale only from a 16-bit view's drawing over it (the
         // race's depth into the frame's alpha): its own colour kept where only
         // alpha changed (ReloadKeepsColour) - not a picture as memory holds it.
-        b.renderer->ReloadKeepsColour(o.by16 && !Is16(o.psm));
+        b.renderer->ReloadKeepsColour(o.by16 && !Is16(o.psm) && !Is24(o.psm));
         // Depth buffers come back whole: the renderer keeps one a target
         // size over the same memory, and a part of one reloaded left the
         // race's garage a few pixels off the software GS.
         const bool full_reload = (r0 == 0 && r1 >= o.height) || depth;
+        u32 c0 = 0, c1 = o.width;
         if (full_reload) {
             if (depth) b.renderer->DepthFromMemory(o.fbp, o.width, o.height, o.fbw, o.psm);
             else b.renderer->TargetFromMemory(o.fbp, o.fbw, o.psm, o.width, o.height);
@@ -920,12 +929,18 @@ Owned& Use(Bridge& b, u32 fbp, u32 fbw, u32 psm, bool depth, u32 width, u32 heig
                 // elsewhere: written back first, above): the fog's own
                 // texture view, a 1024-wide one, came back whole for a few
                 // columns of drawing ~110 times a splitscreen frame.
-                u32 c0 = 0, c1 = o.width;
                 ColumnsOf(o, o.stale_pages, o.width, &c0, &c1);
                 b.renderer->TargetRowsFromMemory(o.fbp, o.fbw, o.psm, o.width, o.height, r0, r1 - r0, c0, c1);
             }
         }
         b.renderer->ReloadKeepsColour(false);
+        // Armored Core draws its scene in 24 bits, then its effects and HUD over the same buffer in 32. Through memory
+        // alone the scene came back at the PS2's size however large it was drawn.
+        if (const Owned* twin = depth || b.renderer->Scale() == 1 ? nullptr : TwinOf(b, fbp, fbw, psm)) {
+            u32 fine = std::min(r1, twin->y1);
+            if (twin->stale && twin->stale_row1 > r0) fine = std::min(fine, twin->stale_row0);
+            if (fine > r0) b.renderer->TargetRowsFromTarget(fbp, fbw, psm, fbp, twin->psm, r0, fine - r0, c0, c1);
+        }
         o.stale_row0 = 0;
         o.stale_row1 = ~0u;
         o.stale_pages.reset();
@@ -1221,6 +1236,37 @@ bool LoadClut(Bridge& b, u64 tex0, u64 texa) {
     return true;
 }
 
+/* The image of a colour buffer, in its own format or the other of the 24- and 32-bit ones, whose first `rows` rows are
+   up to date. */
+const Owned* FreshImage(const Bridge& b, u32 fbp, u32 fbw, u32 psm, u32 rows) {
+    const auto fresh = [&](const Owned* o) { return o && (!o->stale || o->stale_row0 >= rows); };
+    const auto found = b.owned.find(std::make_tuple(fbp, fbw, psm, false));
+    const Owned* own = found != b.owned.end() ? &found->second : nullptr;
+    const Owned* twin = TwinOf(b, fbp, fbw, psm);
+    return fresh(own) ? own : fresh(twin) ? twin : nullptr;
+}
+
+/* A local copy just made in memory, from one target to another: the copy's image gets the source's own pixels, not
+   memory's at the PS2's size. Last Raven draws every frame in one buffer and copies it to the one it shows.
+   shortcut: only for copies that keep their place in a buffer of the same width, handle others when a game needs it */
+void KeepCopyFine(Bridge& b, const ps2gpu::GsLocalCopy& c) {
+    const auto colour = [](u32 psm) { return psm == gs::PSMCT32 || psm == gs::PSMCT24; };
+    if (b.renderer->Scale() == 1 || !colour(c.spsm) || !colour(c.dpsm) || c.sbp % 32 || c.dbp % 32 || c.sbp == c.dbp ||
+        c.sbw != c.dbw || c.sx != c.dx || c.sy != c.dy)
+        return;
+    const u32 rows = c.dy + c.h, fbp = c.dbp / 32;
+    const Owned* source = FreshImage(b, c.sbp / 32, c.sbw, c.spsm, rows);
+    if (!source || source->y1 < rows) return;
+    // only for a buffer that's drawn into or shown, as most copies are textures and don't need an image
+    u32 psm = c.dpsm, shown_fbp = 0, shown_fbw = 0, shown_psm = 0;
+    if (!b.owned.count(std::make_tuple(fbp, c.dbw, psm, false))) {
+        if (const Owned* twin = TwinOf(b, fbp, c.dbw, psm)) psm = twin->psm;
+        else if (!gs::TheGs().Displayed(&shown_fbp, &shown_fbw, &shown_psm) || shown_fbp != fbp) return;
+    }
+    Use(b, fbp, c.dbw, psm, false, source->width, source->height, rows);
+    b.renderer->TargetRowsFromTarget(fbp, c.dbw, psm, source->fbp, source->psm, c.dy, c.h, c.dx, c.dx + c.w);
+}
+
 /* A local-to-local transfer (TRXDIR = 2, Gs::on_local_copy): performed directly
    in GPU local memory (local_copy.comp) without stalling for a CPU readback or
    CPU swizzle loop. Falls back to CPU LocalToLocal for unknown formats, wrapping
@@ -1295,6 +1341,7 @@ bool OnLocalCopy(Bridge& b, u64 bitbltbuf, u64 trxpos, u64 trxreg) {
     }
     b.InvalidateTextures(dst_b0, dst_b1);
     ++b.gpu_local_copies;
+    KeepCopyFine(b, copy);
     return true;
 }
 
@@ -3885,8 +3932,14 @@ bool ShownPicture(std::vector<u32>* pixels, u32* width, u32* height) {
     return gs::TheGs().Picture(pixels, width, height);
 }
 
-/* An image whose shown lines are up to date (a draw may leave rows below them stale: Use). */
-bool ShownFresh(const Owned& o) { return !o.stale || o.stale_row0 >= std::min(gs::TheGs().ShownLines(), 448u); }
+/* The image holding the shown buffer's picture, null when only local memory has it. Armored Core draws in 24 bits and
+   shows the buffer as 32, which is the same picture as the alpha isn't shown. Without the second look it came from
+   local memory, so always at 1x. (A draw may leave rows below the shown lines stale: Use.) */
+const Owned* ShownImage() {
+    u32 fbp = 0, fbw = 0, psm = 0;
+    if (!g_bridge || !gs::TheGs().Displayed(&fbp, &fbw, &psm)) return nullptr;
+    return FreshImage(*g_bridge, fbp, fbw, psm, std::min(gs::TheGs().ShownLines(), 448u));
+}
 
 void PresentGpuPicture(ps2gpu::Display& display, u64 due_ns) {
     std::vector<u32> cover;
@@ -3895,14 +3948,11 @@ void PresentGpuPicture(ps2gpu::Display& display, u64 due_ns) {
         return;
     }
     if (PresentNativeVideoFrame(display, due_ns)) return;
-    u32 fbp = 0, fbw = 0, psm = 0;
-    if (g_bridge && gs::TheGs().Displayed(&fbp, &fbw, &psm)) {
-        auto found = g_bridge->owned.find(std::make_tuple(fbp, fbw, psm, false));
+    if (const Owned* shown = ShownImage()) {
         std::uint64_t image = 0;
         int layout = 0;
         u32 w = 0, h = 0;
-        if (found != g_bridge->owned.end() && ShownFresh(found->second) &&
-            g_bridge->renderer->DisplayTarget(fbp, fbw, psm, &image, &layout, &w, &h)) {
+        if (g_bridge->renderer->DisplayTarget(shown->fbp, shown->fbw, shown->psm, &image, &layout, &w, &h)) {
             // The target's own pixels, as many as the picture's 640x448 at the
             // internal resolution.
             const u32 k = g_bridge->renderer->Scale();
@@ -3963,14 +4013,11 @@ namespace {
 
 /* The shown target copied into a held slot of the display's (-1: none). */
 int HoldGpuPicture(ps2gpu::Display& display) {
-    u32 fbp = 0, fbw = 0, psm = 0;
-    if (!g_bridge || !gs::TheGs().Displayed(&fbp, &fbw, &psm)) return -1;
-    auto found = g_bridge->owned.find(std::make_tuple(fbp, fbw, psm, false));
+    const Owned* shown = ShownImage();
     std::uint64_t image = 0;
     int layout = 0;
     u32 w = 0, h = 0;
-    if (found == g_bridge->owned.end() || !ShownFresh(found->second) ||
-        !g_bridge->renderer->DisplayTarget(fbp, fbw, psm, &image, &layout, &w, &h))
+    if (!shown || !g_bridge->renderer->DisplayTarget(shown->fbp, shown->fbw, shown->psm, &image, &layout, &w, &h))
         return -1;
     const u32 k = g_bridge->renderer->Scale();
     const u32 lines = std::min(gs::TheGs().ShownLines(), 448u);
@@ -4151,8 +4198,9 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
             u32 fbp = 0, fbw = 0, psm = 0;
             if (!g_bridge || !gs::TheGs().Displayed(&fbp, &fbw, &psm)) return false;
             if (g_bridge->primary) {
-                auto found = g_bridge->owned.find(std::make_tuple(fbp, fbw, psm, false));
-                if (found == g_bridge->owned.end() || !ShownFresh(found->second)) return false;
+                const Owned* shown = ShownImage();
+                if (!shown) return false;
+                psm = shown->psm;
             }
             std::vector<u32> rgba;
             u32 w = 0, h = 0;
@@ -4250,6 +4298,7 @@ std::string GpuCaptureScreen(const std::string& dir) {
     }
     u32 fbp = 0, fbw = 0, psm = 0;
     gs::TheGs().Displayed(&fbp, &fbw, &psm);
+    if (const Owned* shown = ShownImage()) psm = shown->psm;
     std::vector<u32> pixels;
     u32 w = 0, h = 0;
     char text[160];
@@ -4274,6 +4323,7 @@ bool GpuShownPicture(std::vector<u32>* pixels, u32* width, u32* height) {
     if (!g_bridge) return false;
     u32 fbp = 0, fbw = 0, psm = 0;
     gs::TheGs().Displayed(&fbp, &fbw, &psm);
+    if (const Owned* shown = ShownImage()) psm = shown->psm;
     std::vector<u32> all;
     u32 w = 0, h = 0;
     if (!g_bridge->renderer->ReadTarget(fbp, fbw, psm, &all, &w, &h)) return false;

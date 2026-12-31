@@ -346,6 +346,14 @@ public:
         Put(a, sizeof a);
         End();
     }
+    void TargetRowsFromTarget(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm, std::uint32_t from_fbp,
+                              std::uint32_t from_psm, std::uint32_t first_row, std::uint32_t rows,
+                              std::uint32_t first_col, std::uint32_t end_col) override {
+        const std::uint32_t a[9] = {fbp, fbw, psm, from_fbp, from_psm, first_row, rows, first_col, end_col};
+        Op(kTargetRowsFromTarget, sizeof a);
+        Put(a, sizeof a);
+        End();
+    }
     void DepthRowsFromMemory(std::uint32_t zbp, std::uint32_t width, std::uint32_t height, std::uint32_t fbw,
                              std::uint32_t zpsm, std::uint32_t first_row, std::uint32_t rows) override {
         depths_.insert(DepthKey(zbp, width, height));
@@ -488,7 +496,7 @@ private:
         kReleaseTexture, kMemoryWrite, kMemoryPatch, kTargetFromMemory, kDepthFromMemory, kTextureFromMemory,
         kClutFromMemory, kClutRows, kReloadKeepsColour, kTargetRowsFromMemory, kDepthRowsFromMemory,
         kTargetToMemory, kDepthToMemory, kChannelShuffle, kLocalCopy, kRunEffect, kUploadReplacement,
-        kUploadMesh, kReleaseMesh, kDrawMesh, kDrawMeshWith, kUseMaterial,
+        kUploadMesh, kReleaseMesh, kDrawMesh, kDrawMeshWith, kUseMaterial, kTargetRowsFromTarget,
     };
     // The images a draw makes (VulkanGsRenderer::Flush): its target, and its
     // depth buffer as large as the target was made.
@@ -764,6 +772,12 @@ private:
                     std::uint32_t a[9];
                     std::memcpy(a, at, sizeof a);
                     r.TargetRowsFromMemory(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]);
+                    break;
+                }
+                case kTargetRowsFromTarget: {
+                    std::uint32_t a[9];
+                    std::memcpy(a, at, sizeof a);
+                    r.TargetRowsFromTarget(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]);
                     break;
                 }
                 case kDepthRowsFromMemory: {
