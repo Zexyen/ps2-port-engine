@@ -5151,6 +5151,50 @@ void GpuBridgeKeepsTheScaleUntilShown() {
     fs::remove_all(dir, ec);
 }
 
+// Armored Core: Last Raven's "Published by Agetec, Inc." is a 256x16 8-bit texture, and its last 64 columns are in blocks
+// well past its size in bytes. They weren't sent to the GPU, so the end of the text was noise.
+void GpuBridgeDecodesAPartPageTexture() {
+    using namespace ps2host::gs;
+    Gs& g = TheGs();
+    constexpr u32 kTbp = 0x2E00, kCbp = 0x3F00;
+    g.WriteRegister(0x18, 0);               // XYOFFSET_1
+    g.WriteRegister(0x47, 0);               // TEST_1: off
+    g.WriteRegister(0x4E, 1ull << 32);      // ZBUF_1: ZMSK=1
+    g.WriteRegister(0x4C, u64(10) << 16);   // FRAME_1: FBP=0, FBW=10, PSMCT32
+    g.WriteRegister(0x40, (u64(639) << 16) | (u64(223) << 48));
+    g.WriteRegister(0x14, 0);               // TEX1_1: nearest
+    g.WriteRegister(0x08, 5);               // CLAMP_1: clamped
+
+    // colour 1 is red, the rest green
+    for (u32 i = 0; i < 256; ++i)
+        g.memory.Write(kCbp, 1, i % 16, i / 16, PSMCT32, i == 1 ? 0x800000FF : 0x8000FF00);
+
+    // a texture 256 wide of one colour, uploaded and drawn at its own size
+    const auto draw = [&](u32 th_log2, u32 colour) {
+        const u32 h = 1u << th_log2;
+        for (u32 y = 0; y < h; ++y)
+            for (u32 x = 0; x < 256; ++x) g.memory.Write(kTbp, 4, x, y, PSMT8, colour);
+        if (g.on_memory) g.on_memory(0, 16384, true);
+        g.WriteRegister(0x06, u64(kTbp) | (u64(4) << 14) | (u64(PSMT8) << 20) | (u64(8) << 26) | (u64(th_log2) << 30) |
+                                  (u64(1) << 34) | (u64(1) << 35) | (u64(kCbp) << 37) | (u64(1) << 61));
+        g.WriteRegister(0x00, 6 | (1 << 4) | (1 << 8));      // SPRITE, TME, FST
+        g.WriteRegister(0x01, 0x80808080);
+        g.WriteRegister(0x03, 0);
+        g.WriteRegister(0x05, 0);
+        g.WriteRegister(0x03, (256 << 4) | (u64(h << 4) << 16));
+        g.WriteRegister(0x05, (256 << 4) | (u64(h << 4) << 16));
+        g.Finish();
+    };
+    draw(6, 2);      // something else in those blocks first, as far as the GPU knows
+    draw(4, 1);
+    if (g.on_memory) g.on_memory(0, 16384, false);
+
+    u32 wrong = 0;
+    for (u32 y = 0; y < 16; ++y)
+        for (u32 x = 0; x < 256; ++x) wrong += (g.memory.Read(0, 10, x, y, PSMCT32) & 0xFFFFFF) != 0xFF;
+    Check(wrong == 0, "a 256x16 8-bit texture is decoded whole");
+}
+
 // Regression test for AC2 (Phobos #88): textured 3D strips drawn with TEX0 = 0
 // (tbp=0, tbw=0, psm=0, 1x1) while drawing into FBP 0. Draws outside block 0
 // (including the same y < 32 row band and other pixels inside page 0) must not
@@ -5381,6 +5425,7 @@ int main() {
     GpuBridgeUpscaledLineAndPointAlignment();
     GpuBridgeKeepsTheScaleUntilShown();
     GpuBridgeSingleBlockTex0NoSpuriousWriteBacks();
+    GpuBridgeDecodesAPartPageTexture();
 #endif
     std::printf(g_failures ? "host tests: %d failed\n" : "host tests: all passed\n", g_failures);
     return g_failures ? EXIT_FAILURE : EXIT_SUCCESS;
