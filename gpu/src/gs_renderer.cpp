@@ -4821,6 +4821,21 @@ void VulkanGsRenderer::UploadDepth(std::uint32_t zbp, std::uint32_t width, std::
     });
 }
 
+/* Whether each pixel of a triangle has its own place as its texel on the GS: the coordinate, less the pixel, stays
+   from 0 to under 1 (1 at the far edges, whose pixels aren't drawn). */
+static bool ReadsItsOwnPixels(const GsDrawState& state, const GsVertex* v) {
+    const float tw = float(state.tw ? state.tw : 2048), th = float(state.th ? state.th : 2048);
+    float least_x = 1.0f, least_y = 1.0f;
+    for (int i = 0; i < 3; ++i) {
+        const float q = v[i].q != 0.0f ? v[i].q : 1.0f;
+        const float dx = v[i].s / q * tw - v[i].x, dy = v[i].t / q * th - v[i].y;
+        if (dx < 0.0f || dx > 1.0f || dy < 0.0f || dy > 1.0f) return false;
+        least_x = std::min(least_x, dx);
+        least_y = std::min(least_y, dy);
+    }
+    return least_x < 1.0f && least_y < 1.0f;
+}
+
 void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v, std::size_t count) {
     RecordShuffle();
     if (!SameBatch(state, state_)) Flush();
@@ -4828,6 +4843,20 @@ void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v
     // drawn already: the batch so far first (the next takes a new copy).
     const bool feedback = state.textured && state.texture_target && state.tex_fbp == state.fbp &&
                           state.tex_fbw == state.fbw && count >= 3;
+    // Texels at their corners (u 0 at pixel 0) are the pixel itself on the GS, but on a target drawn larger they're half
+    // a GS pixel up and to the left: over a strip's edge, in what the triangle before has just drawn (Armored Core:
+    // Nexus's bloom adds the picture to itself in 16 of them, and each edge was a bright line).
+    GsVertex own[3];
+    if (feedback && scale_ > 1 && count == 3 && !state.sprite && !state.bilinear && ReadsItsOwnPixels(state, v)) {
+        const float tw = float(state.tw ? state.tw : 2048), th = float(state.th ? state.th : 2048);
+        for (int i = 0; i < 3; ++i) {
+            own[i] = v[i];
+            own[i].s = (v[i].x + 0.5f) / tw;
+            own[i].t = (v[i].y + 0.5f) / th;
+            own[i].q = 1.0f;
+        }
+        v = own;
+    }
     const bool shader_blend = ShaderBlend(state) && count >= 3;
     // An alpha test whose failing pixels still write (AFAIL FB_ONLY or
     // ZB_ONLY with depth written, RGB_ONLY) is drawn in two passes over the

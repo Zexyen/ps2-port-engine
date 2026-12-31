@@ -859,6 +859,47 @@ void DrawTriangleRunAtScale(ps2gpu::GsRenderer& renderer) {
     renderer.SetScale(1);
 }
 
+// A strip that adds a target to itself, its texels at their corners (Armored Core: Nexus's bloom): drawn larger, no
+// pixel may read what the strip's triangle before has just added - its edges were bright lines.
+void AddedToItselfAtScale(ps2gpu::GsRenderer& renderer) {
+    renderer.SetScale(4);
+    renderer.SetScaleRule(0x2E0, 0x2E1, 1);
+    Rect(renderer, Target(0x2E0), 0, 0, 64, 64, Rgba(0x20, 0x20, 0x20, 0x80));
+
+    ps2gpu::GsDrawState st = Target(0x2E0);
+    st.textured = true;
+    st.texture_target = true;
+    st.tex_fbp = 0x2E0;
+    st.tex_fbw = st.fbw;
+    st.tex_target_psm = st.psm;
+    st.tw = st.th = 64;
+    st.wms = st.wmt = 1;
+    st.tfx = ps2gpu::TextureFunction::Decal;
+    st.blend = true;
+    st.a = ps2gpu::BlendColour::Source;     // (Cs - 0) * FIX + Cd
+    st.b = ps2gpu::BlendColour::Zero;
+    st.c = ps2gpu::BlendAlpha::Fix;
+    st.d = ps2gpu::BlendColour::Dest;
+    st.fix = 0x80;
+    // (the game's coordinates stretch a little too: a texel over at the far side)
+    ps2gpu::GsVertex v[10];
+    for (int i = 0; i < 10; ++i) {
+        const float x = float(i / 2 * 16), y = float(i % 2 * 64);
+        v[i] = {x, y, 0, 0x80, 0x80, 0x80, 0x80, x * 65.0f / 64.0f / 64.0f, y * 65.0f / 64.0f / 64.0f, 1.0f};
+    }
+    for (int i = 0; i < 8; ++i) renderer.DrawTriangles(st, v + i, 3);
+
+    std::vector<std::uint32_t> px;
+    std::uint32_t w = 0, h = 0;
+    Check(renderer.ReadTargetFull(0x2E0, 1, 0, &px, &w, &h) && w == 256 && h == 256, "self-added target readback at 4x");
+    int wrong = 0;
+    for (std::uint32_t y = 0; y < 256 && px.size() == 256 * 256; ++y)
+        for (std::uint32_t x = 0; x < 256; ++x) wrong += (px[y * w + x] & 0xFF) != 0x40;
+    Check(wrong == 0, "a strip added to itself at 4x has no lines along its edges");
+    renderer.SetScaleRule(0, 0, 0);
+    renderer.SetScale(1);
+}
+
 // Generic native mesh shader (gs_mesh_generic.vert): MVP projection, directional
 // + ambient lighting, fog, and perspective texture coordinates.
 void GenericNativeMesh(ps2gpu::GsRenderer& renderer) {
@@ -1219,6 +1260,7 @@ int main() {
     TextureUpscaling(*renderer);
     MinifiedSpriteRange(*renderer);
     DrawTriangleRunAtScale(*renderer);
+    AddedToItselfAtScale(*renderer);
     GenericNativeMesh(*renderer);
     ScissoredDateSetup(*renderer);
     TargetScaleRules(*renderer);
