@@ -58,6 +58,10 @@ void RpcCall(std::uint32_t server, std::uint32_t procedure, std::uint32_t size,
              std::uint32_t receive, std::uint32_t receive_size,
              const std::vector<std::uint8_t>& packet);
 
+/* The EE's answer (an RPC-end packet) to a bind or call a module made of it:
+   what it sent back is already in IOP memory. The waiting thread goes on. */
+void RpcEnd(const std::vector<std::uint8_t>& packet);
+
 /* Runs the IOP until every thread waits, or it has run `instructions` (a
    busy IOP can't hang the EE; the EE's idle wait gives it a short slice, so
    a vertical blank is never kept waiting). */

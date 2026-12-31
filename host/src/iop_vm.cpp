@@ -698,6 +698,29 @@ void RpcCall(u32 server, u32 procedure, u32 size, u32 receive, u32 receive_size,
     Run();
 }
 
+void RpcEnd(const std::vector<u8>& packet) {
+    Vm& vm = TheVm();
+    // SifRpcRendPkt: header, rec_id, pkt_addr, rpc_id, client, the command
+    // answered, the server and its buffers
+    u32 words[12] = {};
+    std::memcpy(words, packet.data(), std::min(sizeof words, packet.size()));
+    const u32 client = words[7];
+    if (!vm.rpc_waiting.erase(client)) return;
+    if (words[8] == kRpcBindCommand) {
+        vm.Write(client + kClientBuffer, words[10], 4);
+        vm.Write(client + kClientControlBuffer, words[11], 4);
+        vm.Write(client + kClientServer, words[9], 4);
+    } else if (const u32 function = vm.Read(client + kClientEndFunction, 4)) {
+        vm.Call(function, {vm.Read(client + kClientEndArgument, 4)});
+    }
+    for (auto& [id, t] : vm.threads)
+        if (!t.ready && t.wait == Wait::Reply && t.object == client) {
+            t.c.r[2] = 0;
+            vm.MakeReady(t);
+        }
+    Run();
+}
+
 u32 Allocate(u32 size) { return TheVm().Allocate(size); }
 void Free(u32 address) { TheVm().Free(address); }
 
@@ -761,7 +784,7 @@ std::string Report() {
     }
     static const char* waits[] = {"ready", "waiting on a semaphore", "waiting on an event flag",
                                   "sleeping", "delayed", "dormant", "serving RPC",
-                                  "waiting on a message box"};
+                                  "waiting on a message box", "waiting for the EE's answer"};
     for (auto& [id, t] : vm.threads) {
         char line[384];
         int n = std::snprintf(line, sizeof line, "  IOP thread %u: %s, priority %d, entry 0x%08X, at 0x%08X",

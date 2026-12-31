@@ -16,6 +16,10 @@
  * what it returns is written to the EE's receive buffer. A server with no host
  * implementation still binds, so the game goes on; its calls are noted - server
  * and procedure - so the report says which IOP services the game needs.
+ *
+ * It goes the other way too: a module the host runs can bind to a server of the
+ * EE's and call it (iop_libs.cpp's BindRpc and CallRpc). The EE's own SIF
+ * library serves those, and its RPC-end packet comes back through here.
  */
 
 #include <algorithm>
@@ -190,6 +194,9 @@ void Command(const std::vector<u8>& packet, const std::vector<u8>& data) {
             QueueEnd(packet, kRpcCall, server, server + 0x100, server + 0x200);
             return;
         }
+        case kRpcEnd:                       // the EE's, to a module that called it
+            iop::RpcEnd(packet);
+            return;
         default:
             if (!(command & 0x80000000u)) {
                 // A command for a module's own handler (sceSifAddCmdHandler on

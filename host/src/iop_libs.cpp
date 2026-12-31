@@ -174,6 +174,20 @@ Outcome ChangeThreadPriority(Vm& vm, Context& c) {
     return vm.in_interrupt ? Outcome::Return : Outcome::Yield;
 }
 
+// ReferThreadStatus(id, iop_thread_info_t*): attr, option, status, entry, stack,
+// stack size, gp, both priorities, what it waits on, wake-ups, registers.
+Outcome ReferThreadStatus(Vm& vm, Context& c) {
+    const u32 id = A(vm, c, 0), info = A(vm, c, 1);
+    const auto found = vm.threads.find(id ? id : vm.current);
+    if (found == vm.threads.end()) return Ret(c, u32(KE_UNKNOWN_THID));
+    const Thread& t = found->second;
+    const u32 status = found->first == vm.current ? 1 : t.ready ? 2 : t.wait == Wait::Dormant ? 0x10 : 4;
+    const u32 words[17] = {0, 0, status, t.entry, t.stack, t.stack_size, t.c.r[28], u32(t.priority), u32(t.priority),
+                           0, status == 4 ? t.object : 0, u32(t.wakeups)};
+    for (u32 i = 0; i < 17; ++i) vm.Write(info + 4 * i, words[i], 4);
+    return Ret(c, KE_OK);
+}
+
 Outcome RotateThreadReadyQueue(Vm& vm, Context& c) {
     Return(c, KE_OK);
     return vm.in_interrupt ? Outcome::Return : Outcome::Yield;
@@ -489,6 +503,15 @@ Outcome GetTimerStatus(Vm& vm, Context& c) {
     const u32 status = t->mode | 0x400 | t->flags;
     t->flags = 0;
     return Ret(c, status);
+}
+
+// GetTimerCounter(id): the count since the counter was last 0.
+Outcome GetTimerCounter(Vm& vm, Context& c) {
+    HardTimer* t = TimerOf(vm, c);
+    if (!t) return Ret(c, u32(KE_ILLEGAL_TIMERID));
+    const u64 start = t->mode ? t->start_us : t->due_us - std::min(t->due_us, HardTimerPeriodUs(*t));
+    const u64 count = (vm.NowUs() - start) * 1000000 / HardTimerTicksUs(*t, 1000000);
+    return Ret(c, u32(t->size == 16 ? count & 0xFFFF : count));
 }
 
 // SetTimerCompare(id, compare): the target, of the counter's width; a counter
@@ -1056,6 +1079,58 @@ Outcome AddCmdHandler(Vm& vm, Context& c) {
     return Ret(c, KE_OK);
 }
 
+// A bind or call of the EE's, sent as the SDK's packet; the caller waits for the
+// answer (RpcEnd) unless `mode` has 1, SIF_RPCM_NOWAIT.
+Outcome SendRpc(Vm& vm, Context& c, u32 client, u32 command, u32 mode, std::initializer_list<u32> fields) {
+    std::vector<u32> words = {0x40, 0, command, 0, 1, client, 1, client};     // header, rec_id, pkt_addr, rpc_id, client
+    words.insert(words.end(), fields);
+    words.resize(0x10);
+    std::vector<u8> packet(0x40);
+    std::memcpy(packet.data(), words.data(), packet.size());
+    vm.rpc_waiting.insert(client);
+    QueueIopPacket(std::move(packet));
+    Return(c, KE_OK);
+    if (mode & 1) return Outcome::Return;
+    if (!vm.Block(c, Wait::Reply, client)) return Ret(c, u32(KE_CAN_NOT_WAIT));
+    return Outcome::Block;
+}
+
+// sceSifBindRpc(client, sid, mode). A server the EE hasn't registered leaves
+// the client's server 0, and modules ask again.
+Outcome BindRpc(Vm& vm, Context& c) {
+    const u32 client = A(vm, c, 0), sid = A(vm, c, 1);
+    vm.Write(client + kClientServer, 0, 4);
+    return SendRpc(vm, c, client, kRpcBindCommand, A(vm, c, 2), {sid});
+}
+
+// sceSifCallRpc(client, procedure, mode, send, send size, receive, receive size,
+// end function, its argument)
+Outcome CallRpc(Vm& vm, Context& c) {
+    const u32 client = A(vm, c, 0), procedure = A(vm, c, 1), mode = A(vm, c, 2);
+    const u32 send = A(vm, c, 3), send_size = A(vm, c, 4), receive = A(vm, c, 5), receive_size = A(vm, c, 6);
+    vm.Write(client + kClientEndFunction, A(vm, c, 7), 4);
+    vm.Write(client + kClientEndArgument, A(vm, c, 8), 4);
+    const u32 buffer = vm.Read(client + kClientBuffer, 4);
+    Memory& ee = GuestMemory();
+    for (u32 i = 0; i < send_size; ++i) ee.Write(buffer + i, vm.Read(send + i, 1), 1);
+    // rmode is always 1, so the answer comes as a packet even when nothing waits
+    return SendRpc(vm, c, client, kRpcCallCommand, mode,
+                   {procedure, send_size, receive, receive_size, 1, vm.Read(client + kClientServer, 4)});
+}
+
+// sceSifCheckStatRpc(client): 1 while the EE hasn't answered.
+Outcome CheckStatRpc(Vm& vm, Context& c) { return Ret(c, u32(vm.rpc_waiting.count(A(vm, c, 0)))); }
+
+Outcome RemoveRpc(Vm& vm, Context& c) {
+    const u32 server = A(vm, c, 0);
+    return Ret(c, vm.rpc_servers.erase(server) ? server : 0);
+}
+
+Outcome RemoveRpcQueue(Vm& vm, Context& c) {
+    const u32 queue = A(vm, c, 0);
+    return Ret(c, vm.rpc_queues.erase(queue) ? queue : 0);
+}
+
 Outcome RemoveCmdHandler(Vm& vm, Context& c) {
     vm.command_handlers.erase(A(vm, c, 0));
     return Ret(c, KE_OK);
@@ -1159,6 +1234,14 @@ Outcome DmaStat(Vm&, Context& c) { return Ret(c, u32(-1)); }    // < 0: finished
 // ---------------------------------------------------------------- cdvdman
 // The disc, read from the user's image. Reads finish at once.
 
+constexpr u32 kCdFuncRead = 1, kCdFuncSeek = 4, kCdFuncBreak = 8;
+
+// A drive command is done: the module's callback runs, as an interrupt, after
+// the call that started it returns.
+void CdDone(Vm& vm, u32 function) {
+    if (vm.cd_callback) vm.completions.push_back({vm.cd_callback, function});
+}
+
 // sceCdRead(lsn, sectors, buffer, mode): mode points at sceCdRMode
 // { u8 trycount, spindlctrl, datapattern, pad }; the pattern picks 2048, 2328
 // or 2340 bytes a sector.
@@ -1169,6 +1252,34 @@ Outcome CdRead(Vm& vm, Context& c) {
     if (!GuestDisc().IsOpen() || !GuestDisc().ReadPattern(lsn, sectors, pattern, data.data()))
         return Ret(c, 0);
     std::memcpy(vm.At(buffer, u32(data.size())), data.data(), data.size());
+    CdDone(vm, kCdFuncRead);
+    return Ret(c, 1);
+}
+
+// sceCdSeek(lsn), sceCdBreak(): done at once, as reads are.
+Outcome CdSeek(Vm& vm, Context& c) { CdDone(vm, kCdFuncSeek); return Ret(c, 1); }
+Outcome CdBreak(Vm& vm, Context& c) { CdDone(vm, kCdFuncBreak); return Ret(c, 1); }
+Outcome CdStatus(Vm&, Context& c) { return Ret(c, 0x0A); }         // SCECdStatPause: ready, not reading
+
+// sceCdCallback(function): what runs when a read, seek or break is done; the one before.
+Outcome CdCallback(Vm& vm, Context& c) {
+    const u32 previous = vm.cd_callback;
+    vm.cd_callback = A(vm, c, 0);
+    return Ret(c, previous);
+}
+
+// sceCdSearchFile(sceCdlFILE* { lsn, size, char name[16], date[8] }, path)
+Outcome CdSearchFile(Vm& vm, Context& c) {
+    const u32 record = A(vm, c, 0);
+    const std::string path = vm.String(A(vm, c, 1), 256);
+    Disc::File file;
+    const bool found = GuestDisc().IsOpen() && GuestDisc().Find(path, &file);
+    Note("iop cd search " + path, "IOP: CD search " + path + (found ? "" : " (not found)"));
+    if (!found) return Ret(c, 0);
+    vm.Write(record, file.lsn, 4);
+    vm.Write(record + 4, file.size, 4);
+    const std::string name = path.substr(path.find_last_of("\\/") + 1);
+    for (u32 i = 0; i < 24; ++i) vm.Write(record + 8 + i, i < 16 && i < name.size() ? u8(name[i]) : 0, 1);
     return Ret(c, 1);
 }
 
@@ -1284,6 +1395,10 @@ Outcome RegisterLibraryEntries(Vm& vm, Context& c) {
     const std::string name = vm.String(table + 12, 8);
     vm.exports[name] = table;
     Note("iop exports " + name, "IOP: a module exports the library " + name);
+    return Ret(c, 0);
+}
+Outcome ReleaseLibraryEntries(Vm& vm, Context& c) {
+    vm.exports.erase(vm.String(A(vm, c, 0) + 12, 8));
     return Ret(c, 0);
 }
 Outcome CheckInit(Vm&, Context& c) { return Ret(c, 1); }
@@ -1482,7 +1597,7 @@ u32 SdVoiceTrans(u32 ch, u32 mode, u32 iop_address, u32 spu_address, u32 size) {
 // sceSdBlockTrans(channel, mode, iop_address, size, ...): with SD_TRANS_LOOP,
 // the hardware streams the buffer's two halves in turn and interrupts after
 // each, at the output rate (48 kHz, 16-bit stereo: 192,000 bytes a second).
-u32 SdBlockTrans(u32 ch, u32 mode, u32 iop_address, u32 size) {
+u32 SdBlockTrans(u32 ch, u32 mode, u32 iop_address, u32 size, u32 start) {
     const u32 channel = ch & 1;
     mode &= 0xFFFF;
     SdLog("BlockTrans %u 0x%X size=0x%X iop=0x%X", channel, mode, size, iop_address);
@@ -1495,8 +1610,10 @@ u32 SdBlockTrans(u32 ch, u32 mode, u32 iop_address, u32 size) {
     b.active = true;
     // Written to the core (SD_TRANS_WRITE): its sound-data input plays the
     // buffer, from IOP memory, as the half-buffer interrupts below pace it.
-    if ((mode & 3) == 0 && iop_address < kRamSize && size <= kRamSize - iop_address)
-        S().spu.SetInput(channel, TheVm().ram + iop_address, size);
+    // SD_TRANS_WRITE_FROM is the same, starting at the address `start`.
+    const bool from = (mode & 3) == 3;
+    if (((mode & 3) == 0 || from) && iop_address < kRamSize && size <= kRamSize - iop_address)
+        S().spu.SetInput(channel, TheVm().ram + iop_address, size, from ? (start & (kRamSize - 1)) - iop_address : 0);
     b.address = iop_address;
     b.size = size;
     b.half = 0;
@@ -1621,7 +1738,7 @@ Outcome SdVoiceTransStub(Vm& vm, Context& c) {
 
 Outcome SdVoiceTransStatus(Vm&, Context& c) { return Ret(c, 1); }     // complete
 
-Outcome SdBlockTransStub(Vm& vm, Context& c) { return Ret(c, SdBlockTrans(c.r[4], c.r[5], A(vm, c, 2), A(vm, c, 3))); }
+Outcome SdBlockTransStub(Vm& vm, Context& c) { return Ret(c, SdBlockTrans(c.r[4], c.r[5], A(vm, c, 2), A(vm, c, 3), A(vm, c, 4))); }
 Outcome SdBlockTransStatusStub(Vm&, Context& c) { return Ret(c, SdBlockTransStatus(c.r[4])); }
 
 Outcome SdStopTrans(Vm&, Context& c) {
@@ -1712,7 +1829,7 @@ const Map& Table() {
         {{"thbase", 11}, TerminateThread}, {{"thbase", 14}, ChangeThreadPriority},
         {{"thbase", 15}, ChangeThreadPriority}, {{"thbase", 16}, RotateThreadReadyQueue},
         {{"thbase", 18}, ReleaseWaitThread}, {{"thbase", 19}, ReleaseWaitThread},
-        {{"thbase", 20}, GetThreadId}, {{"thbase", 24}, SleepThread},
+        {{"thbase", 20}, GetThreadId}, {{"thbase", 22}, ReferThreadStatus}, {{"thbase", 23}, ReferThreadStatus}, {{"thbase", 24}, SleepThread},
         {{"thbase", 25}, WakeupThread}, {{"thbase", 26}, WakeupThread},
         {{"thbase", 27}, CancelWakeupThread}, {{"thbase", 28}, CancelWakeupThread},
         {{"thbase", 33}, DelayThread}, {{"thbase", 34}, GetSystemTime},
@@ -1735,17 +1852,22 @@ const Map& Table() {
         {{"sifcmd", 7}, Succeed}, {{"sifcmd", 8}, SetCmdBuffer}, {{"sifcmd", 9}, Succeed},
         {{"sifcmd", 10}, AddCmdHandler}, {{"sifcmd", 11}, RemoveCmdHandler},
         {{"sifcmd", 12}, SendCmd}, {{"sifcmd", 13}, SendCmd}, {{"sifcmd", 14}, Succeed},
+        {{"sifcmd", 15}, BindRpc}, {{"sifcmd", 16}, CallRpc}, {{"sifcmd", 18}, CheckStatRpc},
+        {{"sifcmd", 24}, RemoveRpc}, {{"sifcmd", 25}, RemoveRpcQueue},
         {{"sifcmd", 17}, RegisterRpc}, {{"sifcmd", 19}, SetRpcQueue}, {{"sifcmd", 22}, RpcLoop},
         {{"sifman", 32}, SetDmaIntr},
         {{"cdvdman", 4}, Succeed}, {{"cdvdman", 6}, CdRead}, {{"cdvdman", 8}, CdGetError},
+        {{"cdvdman", 7}, CdSeek}, {{"cdvdman", 10}, CdSearchFile}, {{"cdvdman", 28}, CdStatus},
+        {{"cdvdman", 37}, CdCallback}, {{"cdvdman", 39}, CdBreak},
         {{"cdvdman", 11}, CdSync}, {{"cdvdman", 12}, CdGetDiskType}, {{"cdvdman", 13}, CdDiskReady},
         {{"loadcore", 5}, FlushDcache}, {{"loadcore", 6}, RegisterLibraryEntries},
+        {{"loadcore", 7}, ReleaseLibraryEntries},
         {{"thmsgbx", 4}, CreateMbx}, {{"thmsgbx", 5}, DeleteMbx},
         {{"thmsgbx", 6}, SendMbx}, {{"thmsgbx", 7}, SendMbx},
         {{"thmsgbx", 8}, ReceiveMbx}, {{"thmsgbx", 9}, PollMbx},
         {{"timrman", 4}, AllocHardTimer}, {{"timrman", 6}, FreeHardTimer},
         {{"timrman", 7}, SetTimerMode}, {{"timrman", 8}, GetTimerStatus},
-        {{"timrman", 11}, SetTimerCompare}, {{"timrman", 16}, GetHardTimerIntrCode},
+        {{"timrman", 10}, GetTimerCounter}, {{"timrman", 11}, SetTimerCompare}, {{"timrman", 16}, GetHardTimerIntrCode},
         {{"timrman", 20}, SetTimerHandler}, {{"timrman", 22}, SetupHardTimer},
         {{"timrman", 23}, StartHardTimer}, {{"timrman", 24}, StopHardTimer},
         {{"sifcmd", 23}, SifGetOtherData},

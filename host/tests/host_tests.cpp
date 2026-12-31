@@ -3381,6 +3381,106 @@ void BlockHalvesRefillFromTheHost() {
     TheVm().Free(buffer);
 }
 
+// A module binds to a server of the EE's and calls it, as FromSoftware's
+// streaming driver does to ask for data: the packets the EE gets, and what its
+// answers change. The EE's side is played by hand.
+void IopCallsAServerOfTheEe() {
+    using namespace ps2host::iop;
+    Vm& vm = TheVm();
+    ps2host::Memory& ee = ps2host::GuestMemory();
+    const u32 inbox = 0x00200000u, list = 0x00200100u, out = 0x00200200u, server_buffer = 0x00200300u;
+    auto to_iop = [&](const std::vector<u32>& words) {      // a command packet by SifSetDma
+        for (u32 i = 0; i < 16; ++i) ee.Write(out + 4 * i, i < words.size() ? words[i] : 0, 4);
+        ee.Write(out, 0x40, 4);
+        const u32 transfer[4] = {out, 0x1000u, 0x40u, 0u};
+        for (u32 i = 0; i < 4; ++i) ee.Write(list + 4 * i, transfer[i], 4);
+        ps2host::SifDma(list, 1);
+    };
+    auto word = [&](u32 i) { return u32(ee.Read(inbox + 4 * i, 4)); };
+    while (ps2host::DeliverIopReply()) {}
+    to_iop({0, 0, 0x80000000u, 0, inbox});                  // where the EE receives
+
+    const u32 client = vm.Allocate(0x100), send = client + 0x40, stack = client + 0x80;
+    IopCall("sifcmd", 15, {client, 0x4011u, 1});            // sceSifBindRpc, not waiting
+    Check(IopCall("sifcmd", 18, {client}) == 1, "IOP RPC: a bind is out");
+    Check(ps2host::DeliverIopReply() && word(2) == 0x80000009u && word(7) == client && word(8) == 0x4011u,
+          "IOP RPC: the EE gets the bind");
+    to_iop({0, 0, 0x80000008u, 0, 1, client, 1, client, 0x80000009u, 0x00345678u, server_buffer, 0});
+    Check(IopCall("sifcmd", 18, {client}) == 0 && vm.Read(client + 36, 4) == 0x00345678u,
+          "IOP RPC: its answer binds the client");
+
+    vm.Write(send, 0xCAFEF00Du, 4);
+    Context c;                                              // sceSifCallRpc(client, 7, not waiting, send, 4, receive, 8, 0, 0)
+    c.r[4] = client; c.r[5] = 7; c.r[6] = 1; c.r[7] = send;
+    c.r[29] = stack;
+    const u32 rest[5] = {4, 0x5000u, 8, 0, 0};
+    for (u32 i = 0; i < 5; ++i) vm.Write(stack + 16 + 4 * i, rest[i], 4);
+    FindLibrary("sifcmd", 16)(vm, c);
+    Check(u32(ee.Read(server_buffer, 4)) == 0xCAFEF00Du, "IOP RPC: the arguments are in the server's buffer");
+    Check(ps2host::DeliverIopReply() && word(2) == 0x8000000Au && word(8) == 7 && word(9) == 4 && word(10) == 0x5000u &&
+              word(11) == 8 && word(13) == 0x00345678u,
+          "IOP RPC: the EE gets the call");
+    to_iop({0, 0, 0x80000008u, 0, 1, client, 1, client, 0x8000000Au});
+    Check(IopCall("sifcmd", 18, {client}) == 0, "IOP RPC: and its end finishes it");
+    vm.Free(client);
+}
+
+// sceCdSt*: N-command 9, how Armored Core: Nexus and the two after it read their movies.
+void CdStreamsSectorsInOrder() {
+    using ps2host::kSectorSize;
+    std::vector<u8> image(24 * kSectorSize, 0);
+    image[16 * kSectorSize] = 1;
+    std::memcpy(&image[16 * kSectorSize + 1], "CD001", 5);
+    for (u32 i = 20; i < 24; ++i) image[i * kSectorSize] = u8(i);
+    ps2host::GuestDisc().Use(image);
+    ps2host::InstallIopServers();
+    const ps2host::RpcServer drive = ps2host::HostRpcServer(0x80000595u);
+    ps2host::Memory& m = ps2host::GuestMemory();
+    const u32 buffer = 0x00100000u;
+    auto stream = [&](u32 lsn, u32 sectors, u32 command) {
+        const u32 words[5] = {lsn, sectors, buffer, command, 0};
+        std::vector<u8> data(sizeof words);
+        std::memcpy(data.data(), words, sizeof words);
+        const std::vector<u8> answer = drive(9, data);
+        u32 word = 0;
+        std::memcpy(&word, answer.data(), 4);
+        return word;
+    };
+    Check(stream(16, 5, 5) == 1 && stream(0, 1, 2) == 0, "cd stream: nothing before it starts");
+    Check(stream(20, 0, 1) == 1 && stream(0, 2, 2) == 2 && m.Read(buffer, 1) == 20 && m.Read(buffer + kSectorSize, 1) == 21,
+          "cd stream: sectors from where it started");
+    Check(stream(0, 1, 2) == 1 && m.Read(buffer, 1) == 22, "cd stream: and on from there");
+    Check(stream(21, 0, 4) == 1 && stream(0, 1, 2) == 1 && m.Read(buffer, 1) == 21, "cd stream: from where it seeks to");
+    Check(stream(0, 40, 2) >> 16 != 0, "cd stream: an error past the disc's end");
+    Check(stream(0, 0, 3) == 1 && stream(0, 1, 2) == 0, "cd stream: stopped");
+    ps2host::GuestDisc().Use({});
+}
+
+// SD_TRANS_WRITE_FROM: a block transfer that starts partway into its buffer.
+void BlockTransferStartsWhereItIsTold() {
+    using namespace ps2host::iop;
+    HeldClock held;
+    Spu2& spu = TheSpu2();
+    std::vector<Spu2::s16> heard;
+    spu.SetOutput([&](const Spu2::s16* frames, Spu2::u32 count) { heard.insert(heard.end(), frames, frames + 2 * count); });
+    const u32 buffer = TheVm().Allocate(0x800);             // two halves, the first silent
+    for (u32 i = 0; i < 512; ++i) {
+        const Spu2::s16 value = 8000;
+        std::memcpy(TheVm().ram + buffer + 0x400 + i * 2, &value, 2);
+    }
+    SoundCatchUp();
+    const std::size_t start = heard.size();
+    SdBlockTrans(1, 0x13, buffer, 0x800, buffer + 0x400);   // SD_TRANS_WRITE_FROM | SD_TRANS_LOOP
+    ps2host::AdvanceClock(4'000'000);                       // 192 samples: inside the second half
+    SoundCatchUp();
+    std::size_t played = 0;                                 // the second half's 8000, give or take the mix's rounding
+    for (std::size_t i = start; i < heard.size(); ++i) played += heard[i] > 7900 && heard[i] <= 8000;
+    Check(played >= 300, "native sound: a block transfer plays from the address it is given");
+    SdBlockTrans(1, 2, 0, 0);
+    spu.SetOutput(nullptr);
+    TheVm().Free(buffer);
+}
+
 // A host RPC server catches the sound up to the request (SoundCatchUp), as
 // the IOP would have run before its server saw it: the stream's position
 // (sceSdBlockTransStatus) is the present's. iop::Run takes it on too, with
@@ -5130,6 +5230,8 @@ int main() {
     IopTimerInterruptsAtItsTarget();
     IopReadsDiscFilesThroughIoman();
     CdSearchFileTakesBothLayouts();
+    CdStreamsSectorsInOrder();
+    IopCallsAServerOfTheEe();
     SpuDecodesAdpcmAndPlaysAVoice();
     SpuPlaysItsSoundDataInput();
     SpuInputInterruptsAtEachHalf();
@@ -5138,6 +5240,7 @@ int main() {
     SpuRoutesCore0ThroughCore1();
     SoundTicksLandOnTheirSample();
     BlockHalvesRefillFromTheHost();
+    BlockTransferStartsWhereItIsTold();
     RpcServersCatchTheSoundUp();
     NativeAudioMixerHookBypassesSpu2();
     // HDR settings defaults, clamping, and PC menu row visibility.

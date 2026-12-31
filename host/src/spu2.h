@@ -89,7 +89,7 @@ public:
 
     /* A core's sound-data input: `size` bytes of PCM at `data` (it stays
        there, the source's memory), from its start; null stops it. */
-    void SetInput(u32 core, const u8* data, u32 size);
+    void SetInput(u32 core, const u8* data, u32 size, u32 from = 0);
 
     /* Data into (or out of) SPU RAM at a byte address, as a transfer would. */
     void Write(u32 address, const u8* data, u32 size);
