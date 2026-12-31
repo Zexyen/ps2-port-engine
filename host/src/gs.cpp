@@ -362,6 +362,18 @@ void Gs::Apply(u32 address, u64 value) {
 
 // ---------------------------------------------------------------- transfers
 
+/* A pixel's bits in a transfer's data, 0 for a format none is made in. */
+static u32 TransferBits(u32 psm) {
+    switch (psm) {
+        case PSMCT32: case PSMZ32: return 32;
+        case PSMCT24: case PSMZ24: return 24;
+        case PSMCT16: case PSMCT16S: case PSMZ16: case PSMZ16S: return 16;
+        case PSMT8: case PSMT8H: return 8;
+        case PSMT4: case PSMT4HL: case PSMT4HH: return 4;
+        default: return 0;
+    }
+}
+
 void Gs::Transfer(u64 low, u64 high) {
     u8 bytes[16];
     std::memcpy(bytes, &low, 8);
@@ -377,6 +389,10 @@ void Gs::TransferBlock(const u8* data, u32 qwords) {
     const u32 dx = Bits(trxpos_, 32, 11), dy = Bits(trxpos_, 48, 11);
     const u32 w = Bits(trxreg_, 0, 12), h = Bits(trxreg_, 32, 12);
     if (!w || !h) { trx_active_ = false; return; }
+    if (on_image && !trx_x_ && !trx_y_ && !trx_partial_bytes_) {
+        const std::size_t size = (std::size_t(w) * h * TransferBits(psm) + 7) / 8;
+        if (size && size <= std::size_t(qwords) * 16 && on_image(data, size)) { trx_active_ = false; return; }
+    }
     // Up to 16 quadwords' pixels at a time, then written a row's run at a
     // time (WriteRun: one call, not one a pixel).
     constexpr u32 kChunk = 16;
@@ -678,16 +694,24 @@ void Gs::Touch(u32 bp, u32 bw, u32 psm, u32 x, u32 y, u32 w, u32 h, bool write) 
                            psm == PSMT8H || psm == PSMT4HL || psm == PSMT4HH) ? 32
                         : (psm == PSMT4) ? 128 : 64;
     const u32 pages_wide = std::max(1u, (psm == PSMT8 || psm == PSMT4) ? bw / 2 : bw);
+    const u32 page_cols = (psm == PSMT8 || psm == PSMT4) ? 128 : 64;
     const u32 rows = (y + h + page_rows - 1) / page_rows;
-    const u32 begin = bp, end = bp + rows * pages_wide * 32;
+    // An odd TBW leaves an 8- or 4-bit row half a page over, and that column's pages go past the last row's. Last Raven's
+    // font is one of those, and it came back from the GPU twice a frame.
+    const u32 last_page = (std::max(y + h, 1u) - 1) / page_rows * pages_wide + (std::max(x + w, 1u) - 1) / page_cols;
+    // From its first row of pages: a movie's picture comes as 1,120 small transfers, most of them far down the buffer.
+    const u32 begin = bp + y / page_rows * pages_wide * 32, end = bp + std::max(rows * pages_wide, last_page + 1) * 32;
     // Written, which blocks the rectangle covers, whole or in part, a block's
     // pixels at a time (8x8 32-bit, 16x8 16-bit, 16x16 8-bit, 32x16 4-bit):
     // only those in part need what was there (with --gpu, brought back from
     // the GPU, which waits for it). Formats that write part of a pixel
-    // (8H, 4HL, 4HH), and a rectangle past the buffer's width, as before.
+    // (8H, 4HL, 4HH) write every block in part. A rectangle past the buffer's
+    // width, as before.
+    const bool part = psm == PSMT8H || psm == PSMT4HL || psm == PSMT4HH;
     u32 cw = 0, ch = 0;
     switch (psm) {
-        case PSMCT32: case PSMCT24: case PSMZ32: case PSMZ24: cw = 8; ch = 8; break;
+        case PSMCT32: case PSMCT24: case PSMZ32: case PSMZ24:
+        case PSMT8H: case PSMT4HL: case PSMT4HH: cw = 8; ch = 8; break;
         case PSMCT16: case PSMCT16S: case PSMZ16: case PSMZ16S: cw = 16; ch = 8; break;
         case PSMT8: cw = 16; ch = 16; break;
         case PSMT4: cw = 32; ch = 16; break;
@@ -701,19 +725,10 @@ void Gs::Touch(u32 bp, u32 bw, u32 psm, u32 x, u32 y, u32 w, u32 h, bool write) 
     const u32 span = end - begin;
     // Fast path: a full-width, page-aligned transfer covers every block in its
     // page rows whole without per-block Memory::Address lookups.
-    const u32 page_cols = (psm == PSMT8 || psm == PSMT4) ? 128 : 64;
-    if (x == 0 && w == pages_wide * page_cols && (y % page_rows) == 0 && (h % page_rows) == 0 && w > 0 && h > 0) {
-        const u32 start_block = bp + (y / page_rows) * pages_wide * 32;
-        if (start_block >= begin) {
-            if (start_block == begin) {
-                cover.assign(span, u8(2));
-            } else {
-                cover.assign(span, u8(0));
-                if (start_block < end) std::fill(cover.begin() + (start_block - begin), cover.end(), u8(2));
-            }
-            on_write(begin, end, cover.data());
-            return;
-        }
+    if (!part && x == 0 && w == pages_wide * page_cols && (y % page_rows) == 0 && (h % page_rows) == 0 && w > 0 && h > 0) {
+        cover.assign(span, u8(2));
+        on_write(begin, end, cover.data());
+        return;
     }
     cover.assign(span, u8(0));
     for (u32 cy = y / ch * ch; cy < y + h; cy += ch)
@@ -724,7 +739,7 @@ void Gs::Touch(u32 bp, u32 bw, u32 psm, u32 x, u32 y, u32 w, u32 h, bool write) 
                 on_memory(begin, end, write);
                 return;
             }
-            const bool whole = cx >= x && cx + cw <= x + w && cy >= y && cy + ch <= y + h;
+            const bool whole = !part && cx >= x && cx + cw <= x + w && cy >= y && cy + ch <= y + h;
             u8& c = cover[block - begin];
             c = std::max<u8>(c, whole ? 2 : 1);
         }

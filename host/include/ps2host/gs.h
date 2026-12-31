@@ -299,6 +299,9 @@ public:
     /* A transfer into local memory that Touch announced is done: its last
        pixel written (the GPU bridge patches what it holds newer then). */
     std::function<void()> on_transfer_done;
+    /* A transfer's whole data, before it's written: true if memory has it
+       already, and it isn't. */
+    std::function<bool(const u8* data, std::size_t size)> on_image;
     /* GS FINISH register (0x61) written: drawing/transfers before it are done
        (sets GS_CSR bit 1 in devices.cpp). */
     std::function<void()> on_finish;
@@ -323,7 +326,7 @@ public:
     /* Changes whenever a CLUT is loaded. */
     u64 clut_loads() const { return clut_loads_; }
     /* Which frame buffer is displayed: FBP (as FRAME has it), FBW, PSM. */
-    bool Displayed(u32* fbp, u32* fbw, u32* psm) const;
+    bool Displayed(u32* fbp, u32* fbw, u32* psm, u32* dbx = nullptr, u32* dby = nullptr) const;
     /* A pixel of a frame buffer as RGBA, whatever its format (alpha 0x80 for
        24-bit formats). */
     u32 FramePixel(u32 fbp, u32 fbw, u32 psm, u32 x, u32 y) const;

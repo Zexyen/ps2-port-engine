@@ -270,7 +270,7 @@ void Gs::DecodeTexture(std::vector<u32>* pixels, u32* width, u32* height) const 
     *height = s.th;
 }
 
-bool Gs::Displayed(u32* fbp, u32* fbw, u32* psm) const {
+bool Gs::Displayed(u32* fbp, u32* fbw, u32* psm, u32* dbx, u32* dby) const {
     int circuit = Bits(pmode_, 1, 1) ? 1 : Bits(pmode_, 0, 1) ? 0 : -1;
     if (circuit < 0) {
         if (!dispfb_[1] && !dispfb_[0]) return false;
@@ -280,6 +280,8 @@ bool Gs::Displayed(u32* fbp, u32* fbw, u32* psm) const {
     *fbp = Bits(fb, 0, 9);
     *fbw = Bits(fb, 9, 6);
     *psm = Bits(fb, 15, 5);
+    if (dbx) *dbx = Bits(fb, 32, 11);
+    if (dby) *dby = Bits(fb, 43, 11);
     return *fbw != 0;
 }
 
