@@ -46,7 +46,8 @@ void RegisterFunctions(const FunctionEntry* table, std::size_t count);
    (engine/ps2decomp/overlay.py): each overlay's translated functions, sorted by
    address, with the first 16 bytes of each one's original code (`checks`, four
    words a function). Overlays may share addresses; a call into one runs the
-   function of whichever overlay's code is in memory there. */
+   function of whichever overlay's code is in memory there - where functions of
+   two start alike, of the overlay with more of its functions in memory. */
 struct OverlayEntry {
     const char* name;
     u32 start, end;                 // its code

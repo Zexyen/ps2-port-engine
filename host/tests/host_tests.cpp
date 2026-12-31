@@ -3718,6 +3718,28 @@ void OverlaysRunWhatIsLoaded() {
         refused = true;
     }
     Check(refused, "overlays: code neither overlay's is not run as either");
+
+    // Last Raven's 0x01C46E10: both overlays have a function there that starts
+    // with the same 16 bytes, so only the rest of the overlay tells them apart.
+    static const ps2host::FunctionEntry same_a[] = {{0x00500000u, OverlayA, "a", 32u}, {0x00500040u, OverlayA, "a", 16u}};
+    static const ps2host::FunctionEntry same_b[] = {{0x00500000u, OverlayB, "b", 32u}, {0x00500040u, OverlayB, "b", 16u}};
+    static const u32 same_a_checks[] = {1u, 2u, 3u, 4u, 0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
+    static const u32 same_b_checks[] = {1u, 2u, 3u, 4u, 0x55555555u, 0x66666666u, 0x77777777u, 0x88888888u};
+    static const ps2host::OverlayEntry same[] = {
+        {"a", 0x00500000u, 0x00500100u, same_a, 2, same_a_checks},
+        {"b", 0x00500000u, 0x00500100u, same_b, 2, same_b_checks},
+    };
+    ps2host::RegisterOverlays(same, 2);
+    for (int loaded = 2; loaded >= 1; --loaded) {
+        const u32* code = loaded == 2 ? same_b_checks : same_a_checks;
+        for (int i = 0; i < 4; ++i) {
+            m.Write(0x00500000u + 4 * i, code[i], 4);
+            m.Write(0x00500040u + 4 * i, code[4 + i], 4);
+        }
+        ps2host::CodeChanged();
+        ps2host::Dispatch(c, 0x00500000u);
+        Check(g_overlay_ran == loaded, "overlays: functions that start the same run from the loaded one");
+    }
     ps2host::RegisterOverlays(nullptr, 0);
 }
 
