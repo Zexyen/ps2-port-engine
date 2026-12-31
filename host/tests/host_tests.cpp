@@ -5363,6 +5363,35 @@ void GpuBridgeDecodesAPartPageTexture() {
     Check(wrong == 0, "a 256x16 8-bit texture is decoded whole");
 }
 
+// Armored Core: Nexus adds its area map to a 24-bit frame by the frame's own alpha. The GS reads that as 0x80, whatever
+// is in those bits, and the map didn't show as they were 0.
+void GpuBridgeBlendsByA24BitFramesAlphaAsOne() {
+    using namespace ps2host::gs;
+    Gs& g = TheGs();
+    const auto xy = [](u32 x, u32 y) { return (u64(x) << 4) | (u64(y) << 20); };
+    const auto into = [&](u32 psm) { g.WriteRegister(0x4C, (u64(8) << 16) | (u64(psm) << 24)); };
+    const auto draw = [&](u64 prim, u32 colour, std::initializer_list<u64> corners) {
+        g.WriteRegister(0x00, prim);
+        g.WriteRegister(0x01, (u64(0x3F800000) << 32) | colour);
+        for (const u64 corner : corners) g.WriteRegister(0x05, corner);
+    };
+    g.WriteRegister(0x18, 0);               // XYOFFSET_1
+    g.WriteRegister(0x47, 0);               // TEST_1: off
+    g.WriteRegister(0x4E, 1ull << 32);      // ZBUF_1: ZMSK=1
+    g.WriteRegister(0x40, (u64(511) << 16) | (u64(223) << 48));
+    g.WriteRegister(0x42, 0x58);            // ALPHA_1: Cs * Ad + Cd
+    into(PSMCT32);
+    draw(6, 0x00000010, {xy(0, 0), xy(512, 224)});      // alpha 0
+    into(PSMCT24);
+    draw(3 | (1 << 6), 0x000F295C, {xy(0, 0), xy(200, 0), xy(0, 200)});
+    draw(6 | (1 << 6), 0x000F295C, {xy(300, 0), xy(400, 100)});
+    g.Finish();
+    if (g.on_memory) g.on_memory(0, 16384, false);
+    Check((g.memory.Read(0, 8, 20, 20, PSMCT32) & 0xFFFFFF) == 0x0F296C, "a triangle is added whole to a 24-bit frame");
+    Check((g.memory.Read(0, 8, 350, 50, PSMCT32) & 0xFFFFFF) == 0x0F296C, "a sprite is added whole to a 24-bit frame");
+    g.WriteRegister(0x42, 0);
+}
+
 // Regression test for AC2 (Phobos #88): textured 3D strips drawn with TEX0 = 0
 // (tbp=0, tbw=0, psm=0, 1x1) while drawing into FBP 0. Draws outside block 0
 // (including the same y < 32 row band and other pixels inside page 0) must not
@@ -5596,6 +5625,7 @@ int main() {
     GpuBridgeKeepsTheScaleUntilShown();
     GpuBridgeSingleBlockTex0NoSpuriousWriteBacks();
     GpuBridgeDecodesAPartPageTexture();
+    GpuBridgeBlendsByA24BitFramesAlphaAsOne();
 #endif
     std::printf(g_failures ? "host tests: %d failed\n" : "host tests: all passed\n", g_failures);
     return g_failures ? EXIT_FAILURE : EXIT_SUCCESS;

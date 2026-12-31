@@ -3124,6 +3124,12 @@ void OnDrawSingle(const gs::Gs::DrawCall& call, u32 min_rows = 0) {
     state.c = ps2gpu::BlendAlpha(std::min(2u, Bits(c.alpha, 4, 2)));
     state.d = ps2gpu::BlendColour(std::min(2u, Bits(c.alpha, 6, 2)));
     state.fix = Bits(c.alpha, 32, 8);
+    // A 24-bit frame has no alpha, and the GS reads it as 0x80, a factor of 1. The target's own is whatever was left there:
+    // Nexus adds its area map to a cleared one, so none of it showed.
+    if (state.c == ps2gpu::BlendAlpha::Dest && Is24(state.psm)) {
+        state.c = ps2gpu::BlendAlpha::Fix;
+        state.fix = 0x80;
+    }
     state.pabe = call.pabe;
     state.fog = (call.prim >> 5) & 1;
     state.fogcol = u32(call.fogcol & 0xFFFFFF);
