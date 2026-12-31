@@ -421,6 +421,8 @@ void Run(u64 slice) {
         }
         for (auto& [id, timer] : vm.hard_timers) {
             if (!timer.running || !timer.handler || now < timer.due_us) continue;
+            // a driver turns this off while it works through a tick, so the next one has to wait or it's lost
+            if (!vm.interrupts[HardTimerIrq(timer)].enabled) continue;
             const u32 next = vm.Call(timer.handler, {timer.common});
             if (!next) { timer.running = false; continue; }
             timer.compare = next;

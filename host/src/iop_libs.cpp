@@ -422,7 +422,8 @@ struct Counter { u32 sources, size, max_prescale, address, irq; };
 constexpr Counter kCounters[6] = {
     {0xB, 16, 1, 0xBF801100u, 4},   {0xD, 16, 1, 0xBF801110u, 5},   {0x1, 16, 8, 0xBF801120u, 6},
     {0x5, 32, 1, 0xBF801480u, 14},  {0x1, 32, 256, 0xBF801490u, 15}, {0x1, 32, 256, 0xBF8014A0u, 16}};
-constexpr u32 kAllocOrder[6] = {2, 5, 4, 3, 0, 1};
+// Counter 5 isn't here as thbase takes it at boot. Drivers rely on that, some use counter 4's interrupt by number.
+constexpr u32 kAllocOrder[5] = {2, 4, 3, 0, 1};
 
 // AllocHardTimer(source, size, prescale): the first free counter that can
 // count that clock, of that width, with that prescale. Its id, as timrman's:
@@ -452,7 +453,11 @@ HardTimer* TimerOf(Vm& vm, Context& c) {
 }
 
 Outcome FreeHardTimer(Vm& vm, Context& c) {
-    return Ret(c, vm.hard_timers.erase(A(vm, c, 0)) ? u32(KE_OK) : u32(KE_ILLEGAL_TIMERID));
+    const HardTimer* t = TimerOf(vm, c);
+    if (!t) return Ret(c, u32(KE_ILLEGAL_TIMERID));
+    vm.interrupts[HardTimerIrq(*t)].enabled = false;
+    vm.hard_timers.erase(A(vm, c, 0));
+    return Ret(c, KE_OK);
 }
 
 // GetHardTimerIntrCode(id): the counter's interrupt code, for intrman.
@@ -585,6 +590,8 @@ Outcome DisableIntr(Vm& vm, Context& c) {
 
 }  // namespace
 
+u32 HardTimerIrq(const HardTimer& t) { return kCounters[t.index].irq; }
+
 bool TimerInterrupts(Vm& vm, u64 now) {
     bool behind = false;
     for (auto& [id, t] : vm.hard_timers) {
@@ -646,6 +653,7 @@ Outcome StartHardTimer(Vm& vm, Context& c) {
     if (!t) return Ret(c, u32(KE_ILLEGAL_TIMERID));
     t->running = true;
     t->due_us = vm.NowUs() + HardTimerPeriodUs(*t);
+    vm.interrupts[HardTimerIrq(*t)].enabled = true;
     return Ret(c, KE_OK);
 }
 
@@ -653,6 +661,7 @@ Outcome StopHardTimer(Vm& vm, Context& c) {
     HardTimer* t = TimerOf(vm, c);
     if (!t) return Ret(c, u32(KE_ILLEGAL_TIMERID));
     t->running = false;
+    vm.interrupts[HardTimerIrq(*t)].enabled = false;
     return Ret(c, KE_OK);
 }
 

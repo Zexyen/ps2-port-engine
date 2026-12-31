@@ -115,6 +115,7 @@ struct HardTimer {
 /* The time between a hardware timer's interrupts; `ticks` of its clock. */
 u64 HardTimerPeriodUs(const HardTimer& t);
 u64 HardTimerTicksUs(const HardTimer& t, u64 ticks);
+u32 HardTimerIrq(const HardTimer& t);       // its interrupt's code, for Vm::interrupts
 
 // An interrupt line as intrman keeps it: the handler registered for it (its
 // return: nonzero, the line is enabled again; 0, it stays disabled), whether

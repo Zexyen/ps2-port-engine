@@ -2995,6 +2995,15 @@ void IopTimerInterruptsAtItsTarget() {
         ps2host::AdvanceClock(16'668'000);                            // 4 * 4167 us = 16.668 ms
         Run(100000);
         Check(vm.Read(h_state, 4) == 4, "timrman: SetTimerHandler catches up all 4 ticks in a frame");
+        // Armored Core: Nexus's sequencer has its timer's interrupt off while it works through a tick
+        Check(IopCall("timrman", 16, {sys_id}) == 15, "timrman: the first 32-bit timer is counter 4, as thbase has 5");
+        IopCall("intrman", 7, {15, 0});
+        ps2host::AdvanceClock(8'334'000);
+        Run(100000);
+        Check(vm.Read(h_state, 4) == 4, "timrman: no ticks while the timer's interrupt is off");
+        IopCall("intrman", 6, {15});
+        Run(100000);
+        Check(vm.Read(h_state, 4) == 6, "timrman: the ticks held meanwhile come once it's on");
         IopCall("timrman", 24, {sys_id});
         IopCall("timrman", 6, {sys_id});
         vm.Free(h_code);
