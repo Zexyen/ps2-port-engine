@@ -722,6 +722,9 @@ public:
                               std::uint32_t height, std::uint32_t first_row, std::uint32_t rows, std::uint32_t first_col,
                               std::uint32_t end_col) override;
     void ReloadKeepsColour(bool keep) override { keep_colour_ = keep; }
+    void TargetRowsFromTarget(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm, std::uint32_t from_fbp,
+                              std::uint32_t from_psm, std::uint32_t first_row, std::uint32_t rows,
+                              std::uint32_t first_col, std::uint32_t end_col) override;
     void DepthRowsFromMemory(std::uint32_t zbp, std::uint32_t width, std::uint32_t height, std::uint32_t fbw,
                              std::uint32_t zpsm, std::uint32_t first_row, std::uint32_t rows) override;
     bool DisplayTarget(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm, std::uint64_t* image, int* layout,
@@ -3266,6 +3269,36 @@ void VulkanGsRenderer::TargetRowsFromMemory(std::uint32_t fbp, std::uint32_t fbw
         SwizzleImage(cmd, params, *t);
         MemoryBarrier(cmd);
     });
+}
+
+void VulkanGsRenderer::TargetRowsFromTarget(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm,
+                                            std::uint32_t from_fbp, std::uint32_t from_psm, std::uint32_t first_row,
+                                            std::uint32_t rows, std::uint32_t first_col, std::uint32_t end_col) {
+    Flush();
+    auto to = targets_.find(Key{fbp, fbw, psm}), from = targets_.find(Key{from_fbp, fbw, from_psm});
+    if (to == targets_.end() || from == targets_.end() || to == from) return;
+    Image& t = to->second;
+    Image& source = from->second;
+    const std::uint32_t end_row = std::min({first_row + rows, t.height, source.height}), k = t.scale;
+    end_col = std::min({end_col, t.width, source.width});
+    if (k == 1 || source.scale != k || end_row <= first_row || end_col <= first_col) return;
+    g_.Record([&](VkCommandBuffer cmd) {
+        Transition(cmd, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+                   VK_PIPELINE_STAGE_TRANSFER_BIT);
+        Transition(cmd, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkImageCopy region{};
+        region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.srcOffset = region.dstOffset = {int(first_col * k), int(first_row * k), 0};
+        region.extent = {(end_col - first_col) * k, (end_row - first_row) * k, 1};
+        vkCmdCopyImage(cmd, source.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t.image,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        g_.Mark(cmd, kProfSwizzle);
+    });
+    // memory has the last word: where it holds another colour, its own comes back
+    keep_colour_ = true;
+    TargetRowsFromMemory(fbp, fbw, psm, t.width, t.height, first_row, end_row - first_row, first_col, end_col);
+    keep_colour_ = false;
 }
 
 void VulkanGsRenderer::DepthRowsFromMemory(std::uint32_t zbp, std::uint32_t width, std::uint32_t height,
