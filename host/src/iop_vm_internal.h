@@ -11,6 +11,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -33,12 +34,18 @@ struct Context {
     u32 pc = 0, npc = 4;
 };
 
-enum class Wait { None, Sema, Event, Sleep, Delay, Dormant, Rpc, Mbx };
+enum class Wait { None, Sema, Event, Sleep, Delay, Dormant, Rpc, Mbx, Reply };
 
 struct RpcRequest {
     u32 server = 0, procedure = 0, size = 0, receive = 0, receive_size = 0;
     std::vector<u8> packet;
 };
+
+// A module's side of a call to the EE (sceSifClientData): what it is bound to,
+// and what to run when an answer comes. Offsets of its fields.
+constexpr u32 kClientBuffer = 20, kClientControlBuffer = 24, kClientEndFunction = 28, kClientEndArgument = 32,
+              kClientServer = 36;
+constexpr u32 kRpcBindCommand = 0x80000009u, kRpcCallCommand = 0x8000000Au;
 
 struct RpcServerEntry {
     u32 sid = 0, server = 0, function = 0, buffer = 0, cfunction = 0, cbuffer = 0, queue = 0;
@@ -168,6 +175,8 @@ struct Vm {
     std::map<u32, RpcServerEntry> rpc_servers;            // server address -> entry
     std::map<u32, u32> rpc_queues;                        // queue address -> thread
     std::map<u32, std::deque<RpcRequest>> rpc_pending;    // queue address -> requests
+    std::set<u32> rpc_waiting;                            // clients (sceSifClientData) the EE hasn't answered yet
+    u32 cd_callback = 0;                         // sceCdCallback's
     u32 command_buffer = 0;                      // where arriving packets are put (the host's)
     u32 handler_table = 0;                       // sceSifSetCmdBuffer's, for its answer
     u64 instructions = 0;

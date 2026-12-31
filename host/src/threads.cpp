@@ -1318,6 +1318,33 @@ bool ThreadSyscall(lifted::Context& c, s32 number, u64& result) {
             }
             result = 0;
             return true;
+        case 0x25: case -0x26: {                     // TerminateThread / iTerminateThread(id)
+            // Another thread, ended wherever it is - ready, waiting, sleeping,
+            // suspended - and left dormant for StartThread or DeleteThread.
+            Thread* t = Find(a0);
+            if (!t || t == s.current || t->state == State::Dormant) { result = u64(s64(-1)); return true; }
+            t->state = State::Dormant;
+            t->suspended = false;
+            t->wakeups = 0;
+            result = a0;
+            return true;
+        }
+        case 0x21: {                                 // DeleteThread(id): a dormant thread, not the caller
+            auto found = s.threads.find(a0);
+            // Not the main thread (RunThreads holds it), nor one whose fiber a
+            // coroutine owns: refused rather than reported gone and kept.
+            if (found == s.threads.end() || found->second.get() == s.current || a0 == 1 ||
+                found->second->state != State::Dormant || found->second->home || found->second->coroutine) {
+                result = u64(s64(-1));
+                return true;
+            }
+            // shortcut: the fiber is freed without unwinding it, so host objects on its stack leak;
+            // fine for libmpeg's decoder threads, revisit if a game terminates threads mid-host-call.
+            if (found->second->fiber) DeleteFiber(found->second->fiber);
+            s.threads.erase(found);
+            result = a0;
+            return true;
+        }
         case 0x2F: case -0x2F:                       // GetThreadId / iGetThreadId
             result = s.current ? s.current->id : 1;
             return true;

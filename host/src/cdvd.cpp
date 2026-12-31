@@ -139,6 +139,7 @@ std::vector<u8> CdInit(u32 /*procedure*/, const std::vector<u8>& /*data*/) { ret
 //      ragged ends through that record { u32 length1, length2, dest1, dest2,
 //      u8 bytes1[64], bytes2[64] }, which the library's completion copies out:
 //      here every byte goes straight to the buffer and the record says none.
+//   9  sceCdStream (Stream, below).
 //  14  sceCdDiskReady (N): 2, SCECdComplete.
 // How long a read takes the drive: a 24x CD's 3.6 MB/s, after a seek. Games
 // time things by it - Mister Mosquito's stage loader moves a sound bank a
@@ -157,6 +158,49 @@ u64 ReadTimeNs(std::size_t bytes) {
 }
 
 
+
+// sceCdStream (N-command 9): { u32 lsn, sectors, EE buffer, command, mode }, how
+// sceCdStInit, sceCdStStart, sceCdStRead and the rest reach the drive. On the
+// console the IOP reads ahead into a ring the game lends it. Here a read takes
+// its sectors straight from the image, so there's always data waiting.
+std::vector<u8> Stream(const std::vector<u8>& data) {
+    enum : u32 { kStart = 1, kRead = 2, kStop = 3, kSeek = 4, kInit = 5, kStatus = 6, kPause = 7, kResume = 8, kSeekFile = 9 };
+    static u32 position = 0, ring_sectors = 0;
+    static bool started = false;
+    const u32 lsn = At(data, 0), sectors = At(data, 4), buffer = At(data, 8), command = At(data, 12);
+    switch (command) {
+        case kInit:
+            ring_sectors = lsn;                 // the ring's size, in the place of the position
+            started = false;
+            return Word(1);
+        case kStart:
+            started = true;
+            position = lsn;
+            return Word(1);
+        case kSeek: case kSeekFile:
+            position = lsn;
+            return Word(1);
+        case kStop:
+            started = false;
+            return Word(1);
+        case kPause: case kResume:
+            return Word(1);
+        case kStatus:                           // the sectors read ahead
+            return Word(started ? ring_sectors : 0);
+        case kRead: {                           // the error in the high half, the sectors read in the low
+            constexpr u32 kReadError = 0x30;  // SCECdErREAD
+            if (!started) return Word(0);
+            std::vector<u8> bytes(std::size_t(sectors) * 2048);
+            if (!GuestDisc().IsOpen() || !GuestDisc().ReadPattern(position, sectors, 0, bytes.data()))
+                return Word(kReadError << 16);
+            GuestMemory().WriteBytes(buffer, bytes.data(), bytes.size());
+            position += sectors;
+            return Word(sectors);
+        }
+    }
+    Note("cd stream " + std::to_string(command), "CD: stream command " + std::to_string(command) + " (answered with zeros)");
+    return Word(0);
+}
 
 std::vector<u8> NCommand(u32 procedure, const std::vector<u8>& data) {
     Memory& m = GuestMemory();
@@ -198,6 +242,8 @@ std::vector<u8> NCommand(u32 procedure, const std::vector<u8>& data) {
             DelayRpcReply(ReadTimeNs(size));
             return Word(1);
         }
+        case 9:
+            return Stream(data);
         case 14:
             return Word(2);
         default:

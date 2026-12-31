@@ -43,7 +43,7 @@ void SdSetCoreAttr(u32 entry, u32 value);
 int  SdSetEffectAttr(u32 core, u32 mode, s32 depth_l, s32 depth_r, u32 delay, u32 feedback);
 void SdGetEffectAttr(u32 core, u32 out[6]);                  // {core, mode, depth_l, depth_r, delay, feedback}
 u32  SdVoiceTrans(u32 ch, u32 mode, u32 iop_address, u32 spu_address, u32 size);   // returns size; NO completion event to host handlers
-u32  SdBlockTrans(u32 ch, u32 mode, u32 iop_address, u32 size);
+u32  SdBlockTrans(u32 ch, u32 mode, u32 iop_address, u32 size, u32 start = 0);
 u32  SdBlockTransStatus(u32 ch);
 /* Monotonic 48 kHz stereo sample count played by core `ch`'s block transfer
    (used by native video A/V sync against sdr Core 0 movie PCM). */
