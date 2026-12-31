@@ -205,6 +205,16 @@ std::pair<u32, u32> Blocks(u32 fbp, u32 fbw, u32 psm, u32 rows) {
     return {begin, begin + std::max(1u, (rows + page_rows - 1) / page_rows) * std::max(1u, fbw) * 32};
 }
 
+/* Where a texture h rows high at block `bp` ends. A page's blocks aren't in
+   reading order, so a texture that fills part of a page can use blocks well
+   past its size in bytes. This counts whole rows of pages, as Blocks does. */
+u32 TextureEnd(u32 bp, u32 bw, u32 psm, u32 h) {
+    const bool wide = psm == gs::PSMT8 || psm == gs::PSMT4;      // 128 pixels a page
+    const u32 page_rows = psm == gs::PSMT4 ? 128 : psm == gs::PSMT8 || Is16(psm) ? 64 : 32;
+    const u32 pages = std::max(1u, wide ? bw / 2 : bw) * ((h + page_rows - 1) / page_rows);
+    return std::min(16384u, bp + pages * 32 + 32);      // +32: REGION modes read past w x h
+}
+
 u32 To16(u32 c) {
     return ((c >> 3) & 31) | (((c >> 11) & 31) << 5) | (((c >> 19) & 31) << 10) | ((c >> 31) << 15);
 }
@@ -1687,8 +1697,7 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32
             const u32 bp = mips.tbp[n];
             const u32 end_n = !region && SingleBlockOf(psm, w, h)
                                   ? std::min(16384u, bp + 1u)
-                                  : std::min(16384u, bp + std::max(1u, std::max(1u, mips.tbw[n]) * 64 * h *
-                                                                           PixelBits(psm) / 8 / 256 + 32));
+                                  : TextureEnd(bp, mips.tbw[n], psm, h);
             t.begin = std::min(t.begin, bp);
             t.end = std::max(t.end, end_n);
             for (u32 p = bp / 32; p < std::min(512u, (end_n + 31) / 32); ++p) t.pages.set(p);
@@ -3010,7 +3019,7 @@ void OnDrawSingle(const gs::Gs::DrawCall& call, u32 min_rows = 0) {
                 // is uploaded into, or a draw since went into the texture's blocks.
                 const auto key = std::make_tuple(c.tex0, c.clamp, call.texa, gs::TheGs().uploads());
                 const u32 tbp = Bits(c.tex0, 0, 14);
-                const u32 tex_blocks = std::max(1u, Bits(c.tex0, 14, 6) * 64 * th * PixelBits(tex_psm) / 8 / 256);
+                const u32 tex_blocks = TextureEnd(tbp, Bits(c.tex0, 14, 6), tex_psm, th) - tbp;
                 if (key != s.texture_state || s.drawn_into(tbp, tex_blocks)) {
                     std::vector<u32> pixels;
                     u32 w = 0, h = 0;
@@ -3193,7 +3202,7 @@ void OnDrawSingle(const gs::Gs::DrawCall& call, u32 min_rows = 0) {
         if (t_offset && Bits(c.clamp, 2, 2) == 0) may = false;
         if (may && state.textured && !state.texture_target) {
             const u32 tbp = Bits(c.tex0, 0, 14), tbw = Bits(c.tex0, 14, 6), tpsm = Bits(c.tex0, 20, 6);
-            const u32 tend = std::min(16384u, tbp + std::max(1u, tbw * 64 * th * PixelBits(tpsm) / 8 / 256 + 32));
+            const u32 tend = TextureEnd(tbp, tbw, tpsm, th);
             // Over the rows a fast primitive can draw (it reaches no further
             // than this one's rows), not all the target could hold: the
             // race keeps textures past its depth buffer's 448 rows.
