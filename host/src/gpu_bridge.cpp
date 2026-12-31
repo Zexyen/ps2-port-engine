@@ -1600,6 +1600,26 @@ bool OwnedTouchedTextureSince(const Owned& o, const Cached& t, u32 tex_psm) {
     return false;
 }
 
+/* Whether the GPU has newer texels inside the region CLAMP keeps an indexed texture to. The rest of the texture's memory
+   can be something else: Last Raven uploads its menus' icons over memory its 3D preview is drawn in, and only patches them
+   into blocks that are the GPU's otherwise. */
+bool GpuHoldsRegion(const Bridge& b, u64 tex0, u64 clamp, u32 psm) {
+    const u32 x0 = Bits(clamp, 4, 10), x1 = Bits(clamp, 14, 10), y0 = Bits(clamp, 24, 10), y1 = Bits(clamp, 34, 10);
+    if (Bits(clamp, 0, 4) != 0xA || x1 < x0 || y1 < y0 || (psm != gs::PSMT8 && psm != gs::PSMT4)) return true;
+    for (u32 y = y0; y <= y1; ++y)
+        for (u32 x = x0; x <= x1; ++x) {
+            u32 nibble = 0;
+            const u32 at = gs::Memory::Address(Bits(tex0, 0, 14), Bits(tex0, 14, 6), x, y, psm, &nibble), block = at / 256;
+            for (const Owned* o : b.newer)
+                if (o->gpu_newer && block >= o->dirty_begin && block < o->dirty_end && o->dirty_pages.test(block / 32)) return true;
+            if (b.blocks[block] != Bridge::kGpuNewer) continue;
+            const u32 bits = (psm == gs::PSMT8 ? 0xFFu : 0xFu << (nibble * 4)) << (at % 4 * 8);
+            const Bridge::Patched& patched = b.patched[block];
+            if (patched.after != b.block_id[block] || (patched.bits[at % 256 / 4] & bits) != bits) return true;
+        }
+    return false;
+}
+
 bool GpuHoldsTexture(const Bridge& b, const Cached& t, u32 psm) {
     for (const Owned* o : b.newer)
         if (OwnedDirtyOverTexture(*o, t, psm)) return true;
@@ -1619,10 +1639,12 @@ void WriteBmp(const std::string& path, const std::vector<u32>& rgba, u32 stride,
 
 // A texture pack's replacement for the texture, uploaded in its place if its
 // file has been read (texture_pack::Find); false if not (yet).
-bool Replace(Bridge& b, Cached& t) {
+bool Replace(Bridge& b, Cached& t, u64 tex0) {
     bool pending = false;
-    const std::shared_ptr<const texture_pack::Image> image = texture_pack::Find(t.pack_name, &pending);
+    std::shared_ptr<const texture_pack::Image> image = texture_pack::Find(t.pack_name, &pending);
     t.pack_pending = pending;
+    if (image && image->over)
+        image = texture_pack::Patched(image, t.pack_name, gs::TheGs().memory, tex0, gs::TheGs().Clut().data());
     if (!image) return false;
     // One image on the GPU for every texture it replaces.
     if (!b.renderer->HasReplacement(image->id)) {
@@ -1652,9 +1674,9 @@ bool Replace(Bridge& b, Cached& t) {
 /* CLAMP as a texture is decoded with it. REGION_CLAMP is left to the shader, which clamps to it anyway, where the region
    starts inside the texture: Last Raven draws each letter with one of its own, and decoded its whole font for each.
    A texture pack names its textures by their region, and the upscaler would mix in what's around it. */
-u64 DecodedClamp(u64 clamp, u32 tw, u32 th) {
+u64 DecodedClamp(u64 clamp, u32 tw, u32 th, u32 bits) {
     static const bool dumping = std::getenv("PS2HOST_TEXTURE_DUMP") != nullptr;
-    if (dumping || texture_pack::Active() || texture_pack::ActiveUpscale() > 1) return clamp;
+    if (dumping || texture_pack::Wanted(bits) || texture_pack::ActiveUpscale() > 1) return clamp;
     if (Bits(clamp, 0, 2) == 2 && Bits(clamp, 4, 10) < tw) clamp = (clamp & ~(0xFFFFFull << 4 | 3ull)) | 1;
     if (Bits(clamp, 2, 2) == 2 && Bits(clamp, 24, 10) < th) clamp = (clamp & ~(0xFFFFFull << 24 | 3ull << 2)) | 1ull << 2;
     return clamp;
@@ -1662,7 +1684,7 @@ u64 DecodedClamp(u64 clamp, u32 tw, u32 th) {
 
 u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32 auto_levels = 1) {
     const u32 tbp = Bits(c.tex0, 0, 14), tbw = Bits(c.tex0, 14, 6), psm = Bits(c.tex0, 20, 6);
-    const u64 clamp = DecodedClamp(c.clamp, tw, th);
+    const u64 clamp = DecodedClamp(c.clamp, tw, th, psm | Bits(c.tex0, 26, 4) << 6 | Bits(c.tex0, 30, 4) << 10);
     // What decides the decoded texels: where and how it is stored (TBP0, TBW,
     // PSM, TW, TH), how a region mode wraps it (CLAMP), TEXA, the CLUT's
     // contents (wherever it was loaded from).
@@ -1733,7 +1755,7 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32
         t.pack_generation = texture_pack::Generation();
         if (pack || t.replaced || active_upscale > 1 || t.upscaled > 1) t.valid = t.decoded = false;
     }
-    if (t.valid && t.pack_pending && pack) Replace(b, t);       // its file read since
+    if (t.valid && t.pack_pending && pack) Replace(b, t, c.tex0);       // its file read since
     // Its replacement gone from the GPU (not drawn for a while): again.
     if (t.replaced && !b.renderer->HasReplacement(t.replacement)) t.valid = t.decoded = false;
     auto effective_upscale = [&](u32 requested) -> u32 {
@@ -1826,6 +1848,7 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32
         // and as the game has it, as a texture pack replaces none of those.
         const bool held = GpuHoldsTexture(b, t, psm) || (clut_rows & ~b.clut_cpu);
         gpu_holds_now = held;
+        const bool replaceable = pack && (!held || (!(clut_rows & ~b.clut_cpu) && !GpuHoldsRegion(b, c.tex0, clamp, psm)));
         Timed timed(Section::GpuSync);
         const TimelineStep step(held ? "sync: a texture decoded on the GPU" : "sync: a texture from the CPU");
         FinishUpload(b);
@@ -1897,7 +1920,7 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32
                 const Bridge::ContentKey new_ckey{key, content};
                 auto hit = b.content_textures.find(new_ckey);
                 if (hit != b.content_textures.end()) {
-                    const bool replacement_ok = !hit->second.replaced || (!held && b.renderer->HasReplacement(hit->second.replacement));
+                    const bool replacement_ok = !hit->second.replaced || (replaceable && b.renderer->HasReplacement(hit->second.replacement));
                     const bool upscale_ok = hit->second.replaced || hit->second.upscaled == wanted_eff_up;
                     if (replacement_ok && upscale_ok) {
                         if (t.renderer_key) {
@@ -1915,7 +1938,7 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32
                         b.texture_bytes += t.bytes;
                         b.content_lru.erase(hit->second.lru);
                         b.content_textures.erase(hit);
-                        if (t.pack_pending && pack && !held) Replace(b, t);
+                        if (t.pack_pending && replaceable) Replace(b, t, c.tex0);
                         t.content = content;
                         t.decoded_serial = b.serial;
                         ++b.unchanged;
@@ -1935,10 +1958,10 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32
                 // PS2HOST_TEXTURE_DUMP=<folder>: each texture the first time it
                 // is decoded, named as a pack's replacement for it would be
                 // (<name>.bmp; a pack wants it as .png or .dds) - to make one.
-                if (!held && (pack || dump_dir))
+                if (replaceable || (!held && dump_dir))
                     t.pack_name = texture_pack::NameOf(gs::TheGs().memory, c.tex0, c.clamp, texa,
                                                        gs::TheGs().Clut().data());
-                if (held || !pack || !Replace(b, t)) gpu_decode(decode_upscale);
+                if (!replaceable || !Replace(b, t, c.tex0)) gpu_decode(decode_upscale);
                 static std::set<std::string> dumped;
                 std::vector<u32> pixels;
                 u32 w = 0, h = 0;
