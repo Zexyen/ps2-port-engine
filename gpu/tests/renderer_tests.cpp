@@ -900,6 +900,66 @@ void AddedToItselfAtScale(ps2gpu::GsRenderer& renderer) {
     renderer.SetScale(1);
 }
 
+// Armored Core's motion blur: a target copied with its texels at their corners, 63 over 64 rows, which on the GS is the
+// picture a whole row down, then read bilinearly from the left and top edges. Drawn larger, both have to land where the
+// GS has them, or the blur leaves a second picture beside the first.
+void TargetCopiesAtScale(ps2gpu::GsRenderer& renderer) {
+    const std::uint32_t from = 0x2E0, to = 0x2E8;
+    renderer.SetScale(4);
+    renderer.SetScaleRule(from, to + 1, 1);
+    Rect(renderer, Target(from), 0, 0, 64, 64, Rgba(0x20, 0x20, 0x20, 0x80));
+    Rect(renderer, Target(from), 8, 8, 24, 24, Rgba(0xE0, 0xE0, 0xE0, 0x80));
+
+    ps2gpu::GsDrawState st = Target(to);
+    st.textured = true;
+    st.texture_target = true;
+    st.tex_fbp = from;
+    st.tex_fbw = st.fbw;
+    st.tex_target_psm = st.psm;
+    st.tw = st.th = 64;
+    st.wms = st.wmt = 1;
+    st.tfx = ps2gpu::TextureFunction::Decal;
+
+    // Where the square starts in the copy, in the larger picture's pixels: an edge at 8 is drawn from 34, not 32, as pixels
+    // are sampled in their middle.
+    auto check = [&](float u0, float u1, float v0, float v1, bool bilinear, bool run, int left, int top, const char* what) {
+        st.bilinear = bilinear;
+        Rect(renderer, Target(to), 0, 0, 64, 64, Rgba(0, 0, 0, 0x80));
+        const ps2gpu::GsVertex a{0, 0, 0, 0x80, 0x80, 0x80, 0x80, u0 / 64, v0 / 64, 1.0f};
+        const ps2gpu::GsVertex b{64, 0, 0, 0x80, 0x80, 0x80, 0x80, u1 / 64, v0 / 64, 1.0f};
+        const ps2gpu::GsVertex c{0, 64, 0, 0x80, 0x80, 0x80, 0x80, u0 / 64, v1 / 64, 1.0f};
+        const ps2gpu::GsVertex d{64, 64, 0, 0x80, 0x80, 0x80, 0x80, u1 / 64, v1 / 64, 1.0f};
+        const ps2gpu::GsVertex v[6] = {a, b, c, b, c, d};
+        if (st.sprite) {
+            renderer.DrawTriangles(st, v, 6);
+        } else if (run) {
+            renderer.DrawTriangleRun(st, v, 3, 2);
+        } else {
+            renderer.DrawTriangles(st, v, 3);
+            renderer.DrawTriangles(st, v + 3, 3);
+        }
+        std::vector<std::uint32_t> px;
+        std::uint32_t w = 0, h = 0;
+        bool ok = renderer.ReadTargetFull(to, 1, 0, &px, &w, &h) && w == 256 && h == 256;
+        int wrong = 0;
+        for (int y = 0; ok && y < 256; ++y)
+            for (int x = 0; x < 256; ++x) {
+                const bool in = x >= left && x < left + 64 && y >= top && y < top + 64;
+                wrong += (px[std::size_t(y) * w + x] & 0xFF) != (in ? 0xE0u : 0x20u);
+            }
+        if (wrong) std::printf("  %s: %d pixels wrong\n", what, wrong);
+        Check(ok && wrong == 0, what);
+    };
+    for (const bool run : {false, true}) {
+        check(0, 64, 0, 63, false, run, 34, 38, "a corner-aligned copy at 4x is a whole row down, as at 1x");
+        check(0.5f, 64.5f, 0.5f, 64.5f, true, run, 34, 34, "a bilinear copy at 4x isn't stretched by the edge reach");
+    }
+    st.sprite = true;
+    check(0.5f, 64.5f, 0.5f, 64.5f, true, false, 34, 34, "nor is a bilinear sprite (Last Raven's)");
+    renderer.SetScaleRule(0, 0, 0);
+    renderer.SetScale(1);
+}
+
 // Generic native mesh shader (gs_mesh_generic.vert): MVP projection, directional
 // + ambient lighting, fog, and perspective texture coordinates.
 void GenericNativeMesh(ps2gpu::GsRenderer& renderer) {
@@ -1261,6 +1321,7 @@ int main() {
     MinifiedSpriteRange(*renderer);
     DrawTriangleRunAtScale(*renderer);
     AddedToItselfAtScale(*renderer);
+    TargetCopiesAtScale(*renderer);
     GenericNativeMesh(*renderer);
     ScissoredDateSetup(*renderer);
     TargetScaleRules(*renderer);
