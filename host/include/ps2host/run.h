@@ -203,6 +203,9 @@ std::string GpuCaptureScreen(const std::string& dir);
 bool GpuShownPicture(std::vector<u32>* pixels, u32* width, u32* height);
 void SavePicture(const std::string& path, const std::vector<u32>& pixels, u32 width, u32 height);
 bool GpuPrimary();
+/* A port's: the game is only drawn on a GPU. Without one the run ends and says
+   why, where it would go on with the software GS. */
+void SetGpuRequired(bool on);
 /* The GPU renderer's internal resolution, now (a GS replay's; a run takes
    the "resolution" setting between frames). */
 void GpuSetScale(u32 scale);
@@ -422,6 +425,10 @@ void SetGameTitle(const std::string& title);
 const std::string& GameTitle();
 bool WindowOpen();
 bool WindowClosed();
+/* Whether the window is a GPU's, not pixels in a window of SDL's or GDI's. */
+bool WindowOnGpu();
+/* A message box, for what a player has to know before the run ends. */
+void ShowError(const std::string& text);
 void PresentFrame();
 /* The window's events alone (PresentFrame without the picture, which the GS
    thread presents): false once it has been closed. */

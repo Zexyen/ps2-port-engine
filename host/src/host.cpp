@@ -581,6 +581,8 @@ void SetFastDisc(bool on) { g_fast_disc = on; }
 void SetFastLoadingDefault(bool on) { g_fast_loading_default = on; }
 bool g_vu_fast_default = false;
 void SetVuFastDefault(bool on) { g_vu_fast_default = on; }
+bool g_gpu_required = false;
+void SetGpuRequired(bool on) { g_gpu_required = on; }
 bool g_frame_pacing_default = true;
 void SetFramePacingDefault(bool on) { g_frame_pacing_default = on; }
 bool FramePacingDefault() { return g_frame_pacing_default; }
@@ -900,6 +902,18 @@ void SetGameIdentity(const std::string& title, const std::string& version,
     if (!exe_dir.empty()) g_game_identity.exe_dir = exe_dir;
 }
 
+namespace {
+// SetGpuRequired's end of a run: said in the log, and to a player who has no log.
+int NoGpu(const Options& options, const std::string& why) {
+    const std::string text = "This needs a graphics card with Vulkan 1.1 or later, and none could be used" +
+                             (why.empty() ? std::string(".") : ": " + why + ".") +
+                             "\n\nUpdating the graphics driver usually fixes this.";
+    std::fprintf(stderr, "[host] %s\n", text.c_str());
+    if (options.window && !options.virtual_time) ShowError(text);
+    return 69;
+}
+}  // namespace
+
 int Run(const Options& options) {
     SetVirtualClock(options.virtual_time);  // before anything reads the clock
     g_trace = options.trace_calls;
@@ -941,6 +955,7 @@ int Run(const Options& options) {
         if (equals != std::string::npos) RunSetting(setting.substr(0, equals), setting.substr(equals + 1));
     }
     if (options.window) OpenWindow(L"PS2 port", 1280, options.launcher ? 720 : 896);      // or the game's title (SetGameTitle)
+    if (options.window && g_gpu_required && !WindowOnGpu()) return NoGpu(options, "");
     std::string disc_path = options.disc_path;
     if (options.launcher && !options.no_launcher && options.window && HasCustomLauncher()) {
         const std::string renderer_before = Setting("renderer", "auto");
@@ -985,8 +1000,10 @@ int Run(const Options& options) {
     if (options.gpu || options.gpu_shadow) {
         std::string error;
         const GpuMode mode = options.gpu ? GpuMode::Primary : options.gpu_shadow_rtt ? GpuMode::ShadowRtt : GpuMode::Shadow;
-        if (!StartGpuRenderer(&error, mode, options.gpu_show))
+        if (!StartGpuRenderer(&error, mode, options.gpu_show)) {
+            if (g_gpu_required) return NoGpu(options, error);
             std::fprintf(stderr, "%s: %s\n", options.gpu ? "--gpu" : "--gpu-shadow", error.c_str());
+        }
     }
     bool sound = false;
     if (options.audio) {

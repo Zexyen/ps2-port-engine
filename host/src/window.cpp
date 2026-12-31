@@ -37,6 +37,7 @@
 #include "ps2host/texture_pack.h"
 
 #ifdef PS2HOST_VULKAN
+#include <SDL3/SDL_messagebox.h>
 #include <SDL3/SDL_scancode.h>
 
 #include "ps2gpu/display.h"
@@ -472,6 +473,22 @@ bool WindowMinimized() {
 }
 
 bool WindowClosed() { return g_closed; }
+
+bool WindowOnGpu() {
+#ifdef PS2HOST_VULKAN
+    return g_display && g_display->SharedGpu();
+#else
+    return false;
+#endif
+}
+
+void ShowError(const std::string& text) {
+#ifdef PS2HOST_VULKAN
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, GameTitle().empty() ? "PS2 port" : GameTitle().c_str(), text.c_str(), nullptr);
+#else
+    (void)text;             // (the caller has it in the log)
+#endif
+}
 
 // A game's own EXIT GAME: as if the window had been closed.
 void QuitGame() { g_closed = true; }

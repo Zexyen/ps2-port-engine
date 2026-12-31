@@ -4438,6 +4438,35 @@ void GsTouchFastPathMatchesBlockLoop() {
     }
 }
 
+// An odd TBW leaves an 8- or 4-bit row half a page over, whose blocks are past the last row's pages (Last Raven's font:
+// 320 wide, 256x256 at 2,2). Every block written has to be in what's reported, by on_write.
+void GsTouchCoversAnOddWidth() {
+    using namespace ps2host::gs;
+    for (u32 psm : {PSMT4, PSMT8}) {
+        Gs g;
+        u32 got_begin = 0, got_end = 0, whole_range = 0;
+        std::vector<u8> cover;
+        g.on_memory = [&](u32, u32, bool) { ++whole_range; };
+        g.on_write = [&](u32 begin, u32 end, const u8* c) {
+            got_begin = begin;
+            got_end = end;
+            cover.assign(c, c + (end - begin));
+        };
+        g.WriteRegister(0x50, (0x3A60ull << 32) | (5ull << 48) | (u64(psm) << 56));
+        g.WriteRegister(0x51, (2ull << 32) | (2ull << 48));
+        g.WriteRegister(0x52, 256ull | (256ull << 32));
+        g.WriteRegister(0x53, 0ull);
+        bool all = !cover.empty();
+        for (u32 y = 2; all && y < 258; ++y)
+            for (u32 x = 2; all && x < 258; ++x) {
+                u32 nibble = 0;
+                const u32 block = Memory::Address(0x3A60, 5, x, y, psm, &nibble) / 256;
+                all = block >= got_begin && block < got_end && cover[block - got_begin];
+            }
+        Check(all && !whole_range, "GS: an upload into an odd-width 4- or 8-bit buffer reports every block it writes");
+    }
+}
+
 #if PS2HOST_VULKAN
 // GPU LocalCopy (local_copy.comp) must match software GS LocalToLocal byte-for-byte
 // across CT32 (including overlapping src/dst), CT24 (preserving top byte), CT16, T8, and T4.
@@ -4674,6 +4703,100 @@ void GpuBridgeCpuClutOverGpuTargetKeepsTextureReplacement() {
           "GPU-rendered CLUT without CPU overwrite still reads GPU-drawn colors");
 
     tp::ClearOverrides();
+}
+
+// A texture sent again and again into memory the GPU drew on: the same bytes, others, and back, one interrupted by a
+// draw, one through a REGION_CLAMP, and with two palettes in turn. Each draw has to show what was sent last.
+void GpuBridgeRepeatedUploadsShowTheLastOne() {
+    using namespace ps2host::gs;
+    Gs& g = TheGs();
+    g.WriteRegister(0x18, 0);               // XYOFFSET_1 = (0, 0)
+    g.WriteRegister(0x47, 0);               // TEST_1: off
+    g.WriteRegister(0x4E, 1ull << 32);      // ZBUF_1: ZMSK=1
+    const auto xy = [](u32 x, u32 y) { return (u64(x) << 4) | (u64(y) << 4) << 16; };
+    const auto start = [&](u32 bp, u32 bw, u32 psm, u32 x, u32 w, u32 h) {
+        g.WriteRegister(0x50, (u64(bp) << 32) | (u64(bw) << 48) | (u64(psm) << 56));
+        g.WriteRegister(0x51, (u64(x) << 32) | (u64(x) << 48));
+        g.WriteRegister(0x52, u64(w) | (u64(h) << 32));
+        g.WriteRegister(0x53, 0);
+    };
+    // the memory the font and its palettes go in, drawn on first
+    const u32 tbp = 0x3400, cbp = 0x3500;
+    g.WriteRegister(0x4C, u64(tbp / 32) | (4ull << 16) | (u64(PSMCT32) << 24));
+    g.WriteRegister(0x40, (255ull << 16) | (127ull << 48));
+    g.WriteRegister(0x00, 6ull);
+    g.WriteRegister(0x01, 0x80402010ull);
+    g.WriteRegister(0x05, xy(0, 0));
+    g.WriteRegister(0x05, xy(256, 128));
+    // 32x28 texels at (2, 2) of a 4-bit texture: every block of it in part
+    const auto send = [&](u32 index, u32 from = 0, u32 to = 28) {
+        const std::vector<u8> words(std::size_t(to - from) * 16, u8(index | index << 4));
+        if (!from) start(tbp, 1, PSMT4, 2, 32, 28);
+        g.Image(words.data(), to - from);
+    };
+    const auto palette = [&](u32 at, u32 one, u32 two) {
+        std::array<u32, 16> entries{};
+        entries[1] = one;
+        entries[2] = two;
+        start(cbp + at, 1, PSMCT32, 0, 8, 2);
+        g.Image(reinterpret_cast<const u8*>(entries.data()), 4);
+    };
+    u32 row = 0;
+    const auto shown = [&](u32 at, u64 clamp = 5) {
+        g.WriteRegister(0x4C, u64(PSMCT32) << 24 | 1ull << 16);         // FBP 0, 64 wide
+        g.WriteRegister(0x40, (63ull << 16) | (63ull << 48));
+        g.WriteRegister(0x08, clamp);
+        g.WriteRegister(0x06, u64(tbp) | (1ull << 14) | (u64(PSMT4) << 20) | (6ull << 26) | (6ull << 30) | (1ull << 34) |
+                                  (1ull << 35) | (u64(cbp + at) << 37) | (1ull << 61));
+        g.WriteRegister(0x00, 6ull | (1ull << 4) | (1ull << 8));
+        g.WriteRegister(0x01, 0x80808080ull);
+        const u32 y = row = (row + 8) % 64;
+        g.WriteRegister(0x03, xy(8, 8));
+        g.WriteRegister(0x05, xy(0, y));
+        g.WriteRegister(0x03, xy(16, 16));
+        g.WriteRegister(0x05, xy(8, y + 8));
+        g.Finish();
+        if (g.on_memory) g.on_memory(0, 64, false);
+        return g.memory.Read(0, 1, 4, y + 4, PSMCT32) & 0xFFFFFFu;
+    };
+    const u32 red = 0x0000F8, green = 0x00F800, blue = 0xF80000;
+    palette(0, 0x80000000u | red, 0x80000000u | green);
+    palette(1, 0x80000000u | blue, 0x80000000u | red);
+    bool right = true;
+    for (int turn = 0; turn < 3; ++turn) {
+        send(1);
+        right &= shown(0) == red && shown(1) == blue && shown(0) == red;
+        send(1);
+        right &= shown(0) == red;
+        send(2);
+        right &= shown(0) == green && shown(1) == red;
+    }
+    Check(right, "GPU: a texture sent again and again shows what was sent last, through either palette");
+    // palettes the GPU draws, a block of one colour each, and one of them drawn again
+    const auto paint = [&](u32 at, u32 colour) {
+        g.WriteRegister(0x4C, u64(cbp / 32) | (1ull << 16) | (u64(PSMCT32) << 24));
+        g.WriteRegister(0x00, 6ull);
+        g.WriteRegister(0x01, 0x80000000ull | colour);
+        g.WriteRegister(0x05, xy(at * 8, 0));
+        g.WriteRegister(0x05, xy(at * 8 + 8, 8));
+    };
+    paint(0, red);
+    paint(1, blue);
+    right = shown(0) == red && shown(1) == blue && shown(0) == red;
+    paint(0, green);
+    Check(right && shown(0) == green && shown(1) == blue, "GPU: palettes the GPU drew are told apart, and seen to change");
+    palette(0, 0x80000000u | red, 0x80000000u | green);
+    // REGION_CLAMP to the texels drawn, as Last Raven draws each letter, then to a single one
+    Check(shown(0, 2 | 2 << 2 | 8ull << 4 | 15ull << 14 | 8ull << 24 | 15ull << 34) == green &&
+              shown(0, 2 | 2 << 2 | 0ull << 4 | 0ull << 14 | 0ull << 24 | 0ull << 34) != green,
+          "GPU: a REGION_CLAMP is kept to without a decode of its own");
+    // a draw in the middle of an upload, then the same upload whole
+    send(1, 0, 2);
+    shown(0);
+    send(1, 2, 28);
+    right = shown(0) == red;
+    send(1);
+    Check(right && shown(0) == red, "GPU: an upload a draw came in the middle of is all there");
 }
 
 // Regression test for sampling a target found inside another via Containing()
@@ -5295,6 +5418,7 @@ int main() {
     GsTouchHighByteUses32RowPages();
     GsPackedGeometryRunMatchesScalar();
     GsTouchFastPathMatchesBlockLoop();
+    GsTouchCoversAnOddWidth();
     GenericNativeCpuAndDirectBatch();
     EeFloatDivByZeroSaturates();
     SettingsReadPastAByteOrderMark();
@@ -5422,6 +5546,7 @@ int main() {
 #if PS2HOST_VULKAN
     GpuBridgeCpuClutOverGpuTargetKeepsTextureReplacement();
     GpuBridgeContainingOffsetRepeatAndClamp();
+    GpuBridgeRepeatedUploadsShowTheLastOne();
     GpuBridgeUpscaledLineAndPointAlignment();
     GpuBridgeKeepsTheScaleUntilShown();
     GpuBridgeSingleBlockTex0NoSpuriousWriteBacks();

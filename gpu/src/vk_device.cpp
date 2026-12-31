@@ -47,15 +47,18 @@ int VkLegacyForced() {
 
 std::uint32_t VkInstanceVersion() { return VkLegacyForced() ? VK_API_VERSION_1_2 : VK_API_VERSION_1_3; }
 
+// PS2HOST_GPU=<part of its name>: that one.
+static bool Named(const VkPhysicalDeviceProperties& p) {
+    const char* want = std::getenv("PS2HOST_GPU");
+    if (!want || !*want) return false;
+    std::string name = p.deviceName, part = want;
+    for (char& ch : name) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+    for (char& ch : part) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+    return name.find(part) != std::string::npos;
+}
+
 int VkDeviceScore(const VkPhysicalDeviceProperties& p) {
-    int score = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 2 : 1;
-    if (const char* want = std::getenv("PS2HOST_GPU")) {
-        std::string name = p.deviceName, part = want;
-        for (char& ch : name) ch = char(std::tolower(static_cast<unsigned char>(ch)));
-        for (char& ch : part) ch = char(std::tolower(static_cast<unsigned char>(ch)));
-        if (!part.empty() && name.find(part) != std::string::npos) score += 10;
-    }
-    return score;
+    return (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 2 : 1) + (Named(p) ? 10 : 0);
 }
 
 namespace {
@@ -81,6 +84,12 @@ bool VkDevicePath(VkPhysicalDevice gpu, VkPath* path, bool* baked, std::string* 
     const int forced = VkLegacyForced();
     *baked = BakedForced();
     const std::vector<VkExtensionProperties> offered = Extensions(gpu);
+    // A Vulkan that draws on the processor (Mesa's llvmpipe) would pass for a GPU, only far too slow to play on. It's
+    // taken when it's named, for tests, like Direct3D 11's software adapter.
+    if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU && !Named(p)) {
+        if (why) *why = std::string(p.deviceName) + " is a software renderer";
+        return false;
+    }
 #ifdef _WIN32
     // A Vulkan that is a layer over Direct3D 12 (Microsoft's, beside the
     // GPU's own driver) says so with VK_KHR_portability_subset: passed over -
