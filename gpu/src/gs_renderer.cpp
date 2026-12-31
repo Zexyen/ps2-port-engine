@@ -4821,19 +4821,53 @@ void VulkanGsRenderer::UploadDepth(std::uint32_t zbp, std::uint32_t width, std::
     });
 }
 
-/* Whether each pixel of a triangle has its own place as its texel on the GS: the coordinate, less the pixel, stays
-   from 0 to under 1 (1 at the far edges, whose pixels aren't drawn). */
-static bool ReadsItsOwnPixels(const GsDrawState& state, const GsVertex* v) {
+/* A triangle that copies a target about 1:1, nearest, as the GS reads it: `v`'s coordinates put in the middle of the
+   texel each pixel takes there. A game puts them at the texels' corners, which only comes out as a whole number of
+   pixels over on the GS's own grid, on a finer one it's off by up to half a GS pixel. Left as they
+   are if the pixels don't all take the texel the same way over. */
+static void SnapToTexels(const GsDrawState& state, GsVertex* v) {
     const float tw = float(state.tw ? state.tw : 2048), th = float(state.th ? state.th : 2048);
-    float least_x = 1.0f, least_y = 1.0f;
+    float d[2][3];
     for (int i = 0; i < 3; ++i) {
         const float q = v[i].q != 0.0f ? v[i].q : 1.0f;
-        const float dx = v[i].s / q * tw - v[i].x, dy = v[i].t / q * th - v[i].y;
-        if (dx < 0.0f || dx > 1.0f || dy < 0.0f || dy > 1.0f) return false;
-        least_x = std::min(least_x, dx);
-        least_y = std::min(least_y, dy);
+        d[0][i] = v[i].s / q * tw - v[i].x;
+        d[1][i] = v[i].t / q * th - v[i].y;
     }
-    return least_x < 1.0f && least_y < 1.0f;
+    float over[2];
+    for (int a = 0; a < 2; ++a) {
+        over[a] = std::floor(std::min({d[a][0], d[a][1], d[a][2]}));
+        // (a whole texel more only at the far edges, whose pixels aren't drawn)
+        const float most = std::max({d[a][0], d[a][1], d[a][2]}), least = std::min({d[a][0], d[a][1], d[a][2]});
+        if (most > over[a] + 1.0f) return;
+        // A small triangle of a stretched picture stays within a texel too, so the stretch itself has to be slight.
+        const auto at = [&](int i) { return a == 0 ? v[i].x : v[i].y; };
+        const float size = std::max({at(0), at(1), at(2)}) - std::min({at(0), at(1), at(2)});
+        if (most - least > size / 32.0f) return;
+        // The first row or column may not be over yet, so it has to be clamped and not wrap round.
+        if (over[a] != 0.0f && (a == 0 ? state.wms : state.wmt) != 1) return;
+    }
+    for (int i = 0; i < 3; ++i) {
+        v[i].s = (v[i].x + over[0] + 0.5f) / tw;
+        v[i].t = (v[i].y + over[1] + 0.5f) / th;
+        v[i].q = 1.0f;
+    }
+}
+
+/* The coordinates of a flat triangle's vertices where gs.vert's edge reach will move them to, half a pixel out: left as
+   they were the picture stretches with the triangle, and one drawn back over itself every frame drifts. */
+static void ReachWithTexture(GsVertex* v) {
+    if (v[0].q != v[1].q || v[1].q != v[2].q) return;
+    const float x1 = v[1].x - v[0].x, y1 = v[1].y - v[0].y, x2 = v[2].x - v[0].x, y2 = v[2].y - v[0].y;
+    const float area = x1 * y2 - x2 * y1;
+    if (area == 0.0f) return;
+    const float s1 = v[1].s - v[0].s, s2 = v[2].s - v[0].s, t1 = v[1].t - v[0].t, t2 = v[2].t - v[0].t;
+    const float sx = (s1 * y2 - s2 * y1) / area, sy = (s2 * x1 - s1 * x2) / area;
+    const float tx = (t1 * y2 - t2 * y1) / area, ty = (t2 * x1 - t1 * x2) / area;
+    for (int i = 0; i < 3; ++i) {
+        const float x = v[i].x <= 0.0f ? 0.5f : 0.0f, y = v[i].y <= 0.0f ? 0.5f : 0.0f;
+        v[i].s -= sx * x + sy * y;
+        v[i].t -= tx * x + ty * y;
+    }
 }
 
 void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v, std::size_t count) {
@@ -4843,18 +4877,14 @@ void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v
     // drawn already: the batch so far first (the next takes a new copy).
     const bool feedback = state.textured && state.texture_target && state.tex_fbp == state.fbp &&
                           state.tex_fbw == state.fbw && count >= 3;
-    // Texels at their corners (u 0 at pixel 0) are the pixel itself on the GS, but on a target drawn larger they're half
-    // a GS pixel up and to the left: over a strip's edge, in what the triangle before has just drawn (Armored Core:
-    // Nexus's bloom adds the picture to itself in 16 of them, and each edge was a bright line).
-    GsVertex own[3];
-    if (feedback && scale_ > 1 && count == 3 && !state.sprite && !state.bilinear && ReadsItsOwnPixels(state, v)) {
-        const float tw = float(state.tw ? state.tw : 2048), th = float(state.th ? state.th : 2048);
-        for (int i = 0; i < 3; ++i) {
-            own[i] = v[i];
-            own[i].s = (v[i].x + 0.5f) / tw;
-            own[i].t = (v[i].y + 0.5f) / th;
-            own[i].q = 1.0f;
-        }
+    // Armored Core's bloom and its copy to the screen read a target from the texels' corners. Above 1x the copy came out
+    // half a row off, so the motion blur left a second picture beside the first, and the bloom left bright lines where it
+    // read what it had just added.
+    const bool target_read = state.textured && state.texture_target && ScaleOf(state.width, state.fbp) > 1;
+    GsVertex own[6];
+    if (target_read && !state.sprite && !state.bilinear && count == 3) {
+        std::copy(v, v + 3, own);
+        SnapToTexels(state, own);
         v = own;
     }
     const bool shader_blend = ShaderBlend(state) && count >= 3;
@@ -5152,6 +5182,11 @@ void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v
             last_flat_valid_ = true;
         }
     }
+    if (target_read && GpuEdgeReach() && (count == 3 || count == 6)) {
+        if (v != own) std::copy(v, v + count, own);
+        for (std::size_t i = 0; i < count; i += 3) ReachWithTexture(own + i);
+        v = own;
+    }
     Append(state, v, count, range);
 }
 
@@ -5167,7 +5202,8 @@ void VulkanGsRenderer::DrawTriangleRun(const GsDrawState& state, const GsVertex*
     const bool depth_written = state.depth && state.depth_write;
     const bool two_pass = state.alpha_test && state.atst != 1 &&
                           (((state.afail == 1 || state.afail == 2) && depth_written) || state.afail == 3);
-    if (per < 3 || per % 3 || feedback || ShaderBlend(state) || two_pass || state.sprite) {
+    const bool target_read = state.textured && state.texture_target && ScaleOf(state.width, state.fbp) > 1;
+    if (per < 3 || per % 3 || feedback || target_read || ShaderBlend(state) || two_pass || state.sprite) {
         for (std::size_t i = 0; i < prims; ++i) DrawTriangles(state, v + i * per, per);
         return;
     }
