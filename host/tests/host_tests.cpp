@@ -3345,6 +3345,37 @@ void SoundTicksLandOnTheirSample() {
     TheVm().Free(iop);
 }
 
+// A driver that refills its voices from the SPU2's interrupt (FromSoftware's FSSDIVAG) gets to do it before the sound
+// goes on, however far behind the sound is.
+void SoundWaitsForItsInterruptsWork() {
+    using namespace ps2host::iop;
+    HeldClock held;
+    Vm& vm = TheVm();
+    Spu2& spu = TheSpu2();
+    SoundCatchUp();
+    const u8 loop[16] = {0x00, 0x07};
+    spu.Write(0x5000, loop, 16);
+    SdSetAddr(0x2000, 0x5000);                      // SSA, voice 0 of core 0
+    SdSetParam(0x0200, 0x1000);
+    SdSetSwitch(0x1500, 1);                         // KON
+    SoundInterrupts(vm, true);
+    SdSetAddr(0x1F00, 0x5000);                      // IRQA, which the voice passes every 28 samples
+    SdSetCoreAttr(0x4, 1);
+    const u64 from = spu.PlayedUs();
+    ps2host::AdvanceClock(16'000'000);
+    SoundInterrupts(vm, true);
+    const u64 at = spu.PlayedUs();
+    Check(at < from + 1000, "SPU2: its interrupt stops the sound");
+    SoundInterrupts(vm, false);
+    Check(spu.PlayedUs() == at, "SPU2: the sound waits for the IOP to answer its interrupt");
+    vm.instructions += 36864;
+    SoundInterrupts(vm, false);
+    Check(spu.PlayedUs() >= at + 900 && spu.PlayedUs() <= at + 1100, "SPU2: and goes on as the IOP works");
+    SoundInterrupts(vm, true);
+    Check(spu.PlayedUs() + 21 >= NowUs(), "SPU2: to the present once the IOP is idle");
+    SdSetSwitch(0x1600, 1);                         // KOFF
+}
+
 // A block transfer's halves refilled by a host driver's handler: each half
 // it fills plays next, whole - runs of 256 samples, each the value written.
 void BlockHalvesRefillFromTheHost() {
@@ -5564,6 +5595,7 @@ int main() {
     SpuInterpolatesAsTheHardware();
     SpuRoutesCore0ThroughCore1();
     SoundTicksLandOnTheirSample();
+    SoundWaitsForItsInterruptsWork();
     BlockHalvesRefillFromTheHost();
     BlockTransferStartsWhereItIsTold();
     RpcServersCatchTheSoundUp();
