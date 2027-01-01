@@ -1440,6 +1440,7 @@ struct Sound {
     u64 tick_period_ns = 0, next_tick_ns = 0;
     bool native = false;            // EnableNativeSound
     bool guest_half = false;        // the IOP's half handler ran: its threads go before the SPU2 reads on
+    bool irq_work = false;          // the SPU2 interrupted the IOP, which hasn't been idle since
     NativeAudioMixer* mixer = nullptr;
     bool sound_enabled = false;
     u32 input_volume[2] = {100, 100};
@@ -1994,6 +1995,7 @@ namespace {
 // The SPU2's own interrupt: playback (or a transfer) reached IRQA.
 void SpuIrq(Vm& vm, u32 core) {
     Sound& s = S();
+    s.irq_work = true;
     NoteIrq(vm.NowUs(), 'F', core, s.spu.GetAddr((0x1Fu << 8) | core), s.spu2.function ? s.spu2.function : s.irq_callback);
     if (s.spu2.function) vm.Call(s.spu2.function, {1u << core, s.spu2.arg});
     else if (s.irq_callback) vm.Call(s.irq_callback, {0});
@@ -2064,13 +2066,17 @@ bool SoundInterrupts(Vm& vm, bool idle) {
     // cycle), never more than 50 ms behind; once the IOP has nothing to do,
     // to the present. Each half the input begins stops it, its interrupt
     // delivered, so the decoder runs before the SPU2 reads on. Only while a
-    // stream plays (a block transfer's input): otherwise to the present, the
+    // stream plays (a block transfer's input) or the IOP is still answering an
+    // interrupt of the SPU2's: otherwise to the present, the
     // sound's interrupts when the IOP's clock gives them (Burnout 3's
     // audio-paced movies are recorded so).
     const u64 executed = vm.instructions - s.sound_instructions;
     s.sound_instructions = vm.instructions;
     const u64 played = s.spu.PlayedUs();
-    const bool streaming = s.spu.InputActive(0) || s.spu.InputActive(1);
+    // A driver that streams through voices (FromSoftware's FSSDIVAG) starts and refills them from the SPU2's interrupt.
+    // If the sound ran to the present before it did, they'd start up to a frame late, and be cut off half a buffer early.
+    if (idle) s.irq_work = false;
+    const bool streaming = s.spu.InputActive(0) || s.spu.InputActive(1) || s.irq_work;
     u64 to = idle || !played || !streaming ? now : std::min(now, played + executed * 1000 / 36864);
     if (to + 50'000 < now) to = now - 50'000;
     Timed timed(Section::Spu2);
